@@ -1,40 +1,34 @@
 """Bleak client + frame toolkit for the Noise ColorFit Pro 6 Max (Creek SDK watch).
 
-State after cloud session 3 (see docs/protocol.md, docs/creek.proto):
-  * KNOWN (exact): the protobuf payload schema -- 361 messages / 120 enums, field numbers
-    and wire types decoded from NoiseFit's protobuf-lite classes (docs/creek.proto).
-    This file embeds the handful needed for read-only queries and decoding.
-  * KNOWN: GATT roles. Service 0x0800: 0x0813 = notify ("Data tx Path", watch->phone),
-    0x0814 = write-without-response ("Data rx Path", phone->watch). The Creek SDK picks
-    chars by property; pick_chars() below never returns the notify char as rx.
-  * UNKNOWN: the Creek frame header byte layout (fields cmdId, cmdType, dataLen,
-    checksum, version are named in creek_head_model.dart), the checksum algorithm and
-    the integer cmdId/cmdType values. They live only in Dart AOT code (libapp.so) and
-    were not recovered in sessions 3 or 4 (blutter was refused by the cloud permission
-    system both times; session 4's capstone pass found no standard CRC constant). So there is NO built-in
-    default layout: build_frame() needs an explicit --layout taken from a capture, and
-    `infer` / `decode` help derive that layout from captured frames.
+State after cloud session 5 (see docs/protocol.md section 3, docs/creek.proto):
+  * KNOWN (exact): the protobuf payload schema, from NoiseFit's protobuf-lite classes
+    (docs/creek.proto). This file embeds the few messages needed for decoding.
+  * KNOWN: GATT roles. Service 0x0800: 0x0813 = notify (watch->phone),
+    0x0814 = write-without-response (phone->watch).
+  * KNOWN (session 5, blutter on Fitbeing 2.8.10, cross-checked on NoiseFit 5.4.8): the
+    11-byte Creek header (HeadModel.modelToUint8List), the CmdType bytes, the full
+    CmdIdMapper table, the fragmentation rule (CreekTransport.seedData) and the CRC
+    routine (BlueTool.getCRC = CRC-16/XMODEM). Ordinary commands carry no CRC; a
+    header-only request ends in two 0x00 bytes; watch->phone frames may end in 2 bytes
+    that the SDK strips without checking (INFERRED to be a CRC, byte order unknown).
+  * NOT verified against the real watch yet. The first live command is the read-only
+    device-info request (CmdId.device, header-only, exactly what the app's
+    FoundationCommand.getDeviceInfo sends). Everything that changes watch state stays
+    behind --unsafe.
 
 Modes:
   python scripts/watch_client.py scan
   python scripts/watch_client.py listen [--addr AA:BB:CC:DD:EE:FF] [--secs 60]
-  python scripts/watch_client.py info   [--addr ...]
-  python scripts/watch_client.py infer  <hex> [<hex> ...] | --file frames.txt
-        # guess header length / dataLen field / checksum from captured frames (offline)
-  python scripts/watch_client.py decode --layout SPEC <hex> [...]       # offline
-  python scripts/watch_client.py query device-info --layout SPEC --cmd-id N --cmd-type N \
-        --i-understand [--addr ...]          # read-only request, layout from a capture
+  python scripts/watch_client.py info   [--addr ...]           # GATT dump only
+  python scripts/watch_client.py query device-info [--addr ...] # read-only request
+  python scripts/watch_client.py decode <hex> [...] [--msg NAME] # offline
+  python scripts/watch_client.py build <cmd> [--payload-hex H]   # offline, prints frames
+  python scripts/watch_client.py selftest
   python scripts/watch_client.py --unsafe send <hex> [--secs 10]
 
-Layout SPEC (from a capture, e.g. via `infer`): comma-separated header fields in wire
-order, each name:type with type in u8,u16le,u16be,u32le,u32be; optional checksum algo and
-coverage on the checksum field, e.g.
-   "cmdId:u8,cmdType:u8,dataLen:u16le,checksum:u16le:crc16_modbus:payload,version:u8"
-This example is a FORMAT EXAMPLE ONLY, not the watch's real layout.
-
-Run `listen` with the phone's Bluetooth OFF first (one central at a time).
+Run `listen`/`query` with the phone's Bluetooth OFF first (one central at a time).
 """
-import argparse, asyncio, struct, sys, time, zlib
+import argparse, asyncio, struct, sys, time
 
 NAME_PREFIX = "ColorFit Pro 6 Max"
 
@@ -213,165 +207,198 @@ def pb_pretty(buf, msg=None, indent=0):
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- checksum candidates
-def sum8(b): return sum(b) & 0xFF
-def sum16(b): return sum(b) & 0xFFFF
-def xor8(b):
-    x = 0
-    for c in b:
-        x ^= c
-    return x
-
-
-def _crc16(data, poly, init, refin, xorout=0):
+# ---------------------------------------------------------------- checksum
+def crc16_xmodem(data, init=0):
+    """BlueTool.getCRC (Fitbeing @0x21bd108); getNewCRC is the same loop with a caller
+    supplied init. Byte-swap / xor form of CRC-16/XMODEM (poly 0x1021, init 0, no
+    reflection, no xorout). Check value over b"123456789" is 0x31C3."""
     crc = init
-    for c in data:
-        if refin:
-            crc ^= c
-            for _ in range(8):
-                crc = (crc >> 1) ^ poly if crc & 1 else crc >> 1
+    for b in data:
+        crc = ((crc & 0xFF00) >> 8) | ((crc & 0xFF) << 8)
+        crc ^= b & 0xFF
+        crc ^= (crc & 0xFF) >> 4
+        crc ^= (crc << 12) & 0xFFFF
+        crc ^= ((crc & 0xFF) << 5) & 0xFFFF
+    return crc & 0xFFFF
+
+
+checksum = crc16_xmodem
+
+
+# ---------------------------------------------------------------- frame
+# Header, 11 bytes (HeadModel.modelToUint8List; uint8ListToModel reads the same offsets):
+#   0     cmdType   CMD_TYPE byte (0xC1 = start / single packet)
+#   1     seq       rolling counter, pre-incremented, 1..0x7f then 0; +0x80 = resend
+#   2     prioflag  8-bit flag field, app default 0x01 (bit names not recovered)
+#   3     version   HeadModel field, app default 1 (name INFERRED)
+#   4     cmdSub    CmdIdMapper.cmdIdToCoding()[0]
+#   5     cmdGroup  CmdIdMapper.cmdIdToCoding()[1]
+#   6..9  frameLen  u32 little-endian (BlueTool.int4ToList) = 11 + len(payload)
+#   10    code      CodeType index 0..6; 0 = success, the app always sends 0
+#   11..  payload   protobuf (docs/creek.proto)
+HEADER_LEN = 11
+CMD_TYPE = {"start": 0xC1, "middle": 0xC2, "end": 0xC3, "stopRequest": 0xCC, "stopReceive": 0xCD}
+CMD_TYPE_NAMES = {v: k for k, v in CMD_TYPE.items()}
+
+# CmdIdMapper._map: CmdId name -> (header byte 4, header byte 5). 141 entries, identical
+# in Fitbeing 2.8.10 and NoiseFit 5.4.8. Request/reply message per id: docs/protocol.md.
+CMD_IDS = {
+    "device": (0, 1), "time": (0, 2), "user": (0, 3), "language": (0, 4), "binding": (0, 5),
+    "health": (0, 14), "healthSync": (1, 14), "sensor": (0, 33), "log": (0, 32), "alarm": (0, 7),
+    "disturb": (0, 8), "disturbNew": (1, 8), "screen": (0, 9), "monitor": (0, 10),
+    "sleepMonitor": (0, 11), "waterMonitor": (0, 12), "standing": (0, 13), "menstrual": (0, 15),
+    "update": (0, 16), "music": (0, 17), "weather": (0, 18), "messageType": (0, 19),
+    "messageApp": (1, 19), "messageOnOff": (2, 19), "messageStatus": (3, 19),
+    "messageName": (4, 19), "messageReply": (5, 19), "messageSeedReply": (6, 19), "call": (0, 20),
+    "callReminder": (1, 20), "callState": (2, 20), "sportType": (0, 21), "sportSort": (1, 21),
+    "sportSub": (2, 21), "sportIdentification": (3, 21), "sportHeartRate": (4, 21),
+    "sportVo2": (6, 21), "sportLive": (7, 21), "sportControl": (8, 21), "sportGps": (5, 21),
+    "watchDial": (0, 22), "schedule": (0, 23), "findPhone": (0, 24), "gesture": (0, 59),
+    "card": (0, 26), "worldTime": (0, 27), "contacts": (0, 28), "contactsSOS": (0, 31),
+    "mtu": (0, 34), "system": (0, 6), "event": (0, 29), "table": (0, 30), "appTable": (1, 30),
+    "hotKey": (0, 35), "wtm": (0, 36), "focus": (0, 37), "alexa1": (0, 25), "alexa2": (1, 25),
+    "alexa3": (2, 25), "alexa_alarm": (3, 25), "alexa_reminder": (4, 25), "alexa_timer": (5, 25),
+    "alexa_weather": (6, 25), "alexa_notify": (7, 25), "voice_assistant": (0, 42),
+    "voice_assistant_status": (1, 42), "voice_assistant_result": (2, 42),
+    "voice_assistant_table": (3, 42), "voice_assistant_prompt": (5, 42), "alexa_config": (8, 25),
+    "app": (0, 38), "track": (0, 39), "skill": (0, 43), "skillTime": (1, 43),
+    "skillStopwatch": (2, 43), "skillNapTimer": (3, 43), "skillWeather": (4, 43),
+    "skillMusic": (5, 43), "skillAppList": (7, 43), "skillCall": (6, 43),
+    "prescriptionConfig": (0, 44), "prescriptionRecord": (1, 44), "applets": (0, 40),
+    "http": (0, 41), "alipay": (0, 45), "morning": (0, 46), "appSleep": (0, 47),
+    "sleepScore": (1, 47), "waterAssistant": (0, 48), "pspKey": (0, 49), "watchSensor": (0, 50),
+    "localMusic": (0, 51), "font": (0, 52), "watchDirection": (0, 53), "calendar": (0, 55),
+    "healthSnap": (0, 56), "healthMeasure": (0, 54), "sportCourse": (9, 21), "geo": (0, 58),
+    "ringReminder": (1, 54), "motionRecognition": (2, 54), "watchReminderSwitch": (3, 54),
+    "activeOta": (0, 60), "voice_assistant_dial": (4, 42), "medicineRemind": (0, 62),
+    "bloodPressure": (0, 61), "cardioFitness": (0, 57), "trainingLoad": (0, 63),
+    "volumeAdjust": (0, 64), "exerciseAction": (11, 21), "totalMileage": (10, 21),
+    "ringAlarm": (4, 54), "qrCodeList": (0, 65), "hydrateAssistant": (0, 67),
+    "hydrateAssistantSet": (1, 67), "healthRealtime": (0, 68), "healthRealtimeData": (1, 68),
+    "healthRealtimeQuery": (2, 68), "deviceStatus": (0, 69), "vitalityScore": (0, 70),
+    "prayer": (0, 71), "irCalibrationButton": (5, 54), "motorPreview": (6, 54),
+    "onekeyMeasure": (7, 54), "hydrateAssistantSupportType": (2, 67),
+    "hydrateAssistantUpdateNotify": (3, 67), "voiceAssistantConfig": (9, 42),
+    "voiceAssistantNotify": (10, 42), "voiceAssistantTranslationConfigNotify": (6, 42),
+    "voiceAssistantTranslationResult": (7, 42), "voiceAssistantTranslationPlay": (8, 42),
+    "offlineMap": (0, 72), "nfcCard": (0, 80), "fileTran": (0, 66), "exerciseAllSport": (12, 21),
+    "exerciseTarget": (13, 21), "hrBroadcastSwitch": (0, 73), "routeMapSwitch": (0, 74),
+    "passcode": (0, 76), "fifa": (0, 77), "sportAdjust": (14, 21),
+}
+CMD_ID_NAMES = {v: k for k, v in CMD_IDS.items()}
+
+# Reply message per CmdId, for decoding (parsingData branches). Only ids embedded in SCHEMA.
+REPLY_MSG = {"device": "protocol_device_info", "mtu": "protocol_connect_status_inquire_reply"}
+
+_seq = 0
+
+
+def next_seq():
+    """Static counter in modelToUint8List: 0x7f wraps to 0, else +1 (first frame is 1)."""
+    global _seq
+    _seq = 0 if _seq == 0x7F else _seq + 1
+    return _seq
+
+
+def build_header(cmd, payload_len, seq, cmd_type="start", prioflag=0x01, version=1, code=0):
+    sub, group = CMD_IDS[cmd]
+    return bytes([CMD_TYPE[cmd_type], seq & 0xFF, prioflag, version, sub, group]) + \
+        struct.pack("<I", HEADER_LEN + payload_len) + bytes([code])
+
+
+def build_frame(cmd, payload=None, seq=None, **kw):
+    """Logical frame as CreekTransport.seedData assembles it before fragmenting.
+
+    payload=None is a header-only request (e.g. getDeviceInfo): frameLen = 11 and two
+    bytes are appended, the CRC of an empty list, i.e. 00 00. With a protobuf payload
+    (classes on _isSkipCrc's list, which covers the *_operate requests) the payload
+    follows the header and nothing is appended."""
+    seq = next_seq() if seq is None else seq
+    if payload is None:
+        return build_header(cmd, 0, seq, **kw) + b"\x00\x00"
+    return build_header(cmd, len(payload), seq, **kw) + bytes(payload)
+
+
+def tran_mtu_from_device(v):
+    """tranMtu from protocol_connect_status_inquire_reply field 2 (getTranMtuSize)."""
+    return 440 if v > 450 else (v - 10 if v > 180 else v - 2)
+
+
+def fragment(frame, tran_mtu):
+    """seedData's split. First write = header + payload[:tran_mtu-11] (tran_mtu bytes);
+    each later write = [0xC2|0xC3, seq] + up to tran_mtu payload bytes; 0xC3 marks the
+    last piece. SDK quirk kept: if the rest is an exact multiple of tran_mtu no 0xC3 is
+    sent. Frames with len+2 <= tran_mtu go in one write."""
+    if len(frame) + 2 <= tran_mtu:
+        return [frame]
+    seq = frame[1]
+    out = [frame[:tran_mtu]]
+    rest = frame[tran_mtu:]
+    while rest:
+        if len(rest) < tran_mtu:
+            out.append(bytes([CMD_TYPE["end"], seq]) + rest)
+            break
+        out.append(bytes([CMD_TYPE["middle"], seq]) + rest[:tran_mtu])
+        rest = rest[tran_mtu:]
+    return out
+
+
+def parse_header(data):
+    if len(data) < HEADER_LEN:
+        raise ValueError("short frame")
+    sub, group = data[4], data[5]
+    return {
+        "cmdType": CMD_TYPE_NAMES.get(data[0], hex(data[0])),
+        "seq": data[1] & 0x7F, "resend": bool(data[1] & 0x80),
+        "prioflag": data[2], "version": data[3],
+        "cmdId": CMD_ID_NAMES.get((sub, group), f"unknown({sub},{group})"),
+        "cmdBytes": (sub, group),
+        "frameLen": struct.unpack_from("<I", data, 6)[0],
+        "code": data[10],
+    }
+
+
+def parse_frame(data):
+    """Header dict + payload for one reassembled frame. Bytes beyond frameLen are kept as
+    'trailer'; the SDK drops exactly 2 of them unchecked. Their CRC match is reported in
+    both byte orders, as information only."""
+    h = parse_header(data)
+    n = h["frameLen"]
+    h["payload"] = data[HEADER_LEN:n]
+    trailer = data[n:]
+    h["trailer"] = trailer.hex(" ")
+    if len(trailer) == 2:
+        c = crc16_xmodem(data[:n])
+        h["trailer_crc"] = {"le": trailer == struct.pack("<H", c), "be": trailer == struct.pack(">H", c),
+                            "le_payload": trailer == struct.pack("<H", crc16_xmodem(h["payload"])),
+                            "be_payload": trailer == struct.pack(">H", crc16_xmodem(h["payload"]))}
+    return h
+
+
+class Reassembler:
+    """CreekGlobalNotice: notifications whose byte 0 is a CMD_TYPE value are collected per
+    seq & 0x7f; the first piece is kept whole, later pieces lose their 2-byte prefix; the
+    frame is complete when the collected length equals frameLen (or frameLen + 2)."""
+
+    def __init__(self):
+        self.parts = {}
+
+    def feed(self, data):
+        if not data or data[0] not in CMD_TYPE_NAMES or len(data) < 2:
+            return None
+        key = data[1] & 0x7F
+        if key not in self.parts or data[0] == CMD_TYPE["start"]:
+            if len(data) < HEADER_LEN:
+                return None
+            self.parts[key] = bytearray(data)
         else:
-            crc ^= c << 8
-            for _ in range(8):
-                crc = ((crc << 1) ^ poly) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return crc ^ xorout
-
-
-def crc16_modbus(b): return _crc16(b, 0xA001, 0xFFFF, True)          # reflected 0x8005
-def crc16_arc(b): return _crc16(b, 0xA001, 0x0000, True)
-def crc16_ccitt_false(b): return _crc16(b, 0x1021, 0xFFFF, False)
-def crc16_xmodem(b): return _crc16(b, 0x1021, 0x0000, False)
-def crc16_kermit(b): return _crc16(b, 0x8408, 0x0000, True)
-def crc32(b): return zlib.crc32(b) & 0xFFFFFFFF
-
-
-CHECKSUMS = {f.__name__: f for f in (sum8, sum16, xor8, crc16_modbus, crc16_arc, crc16_ccitt_false,
-                                     crc16_xmodem, crc16_kermit, crc32)}
-# Standard check values over b"123456789" (self-test: python watch_client.py selftest)
-CHECK_123456789 = {"crc16_modbus": 0x4B37, "crc16_arc": 0xBB3D, "crc16_ccitt_false": 0x29B1,
-                   "crc16_xmodem": 0x31C3, "crc16_kermit": 0x2189, "crc32": 0xCBF43926,
-                   "sum8": 0xDD, "xor8": 0x31}
-
-FMT = {"u8": "<B", "u16le": "<H", "u16be": ">H", "u32le": "<I", "u32be": ">I"}
-
-
-# ---------------------------------------------------------------- frame layout
-class Layout:
-    """Header layout parsed from a SPEC string (see module docstring)."""
-
-    def __init__(self, spec):
-        self.fields = []   # (name, fmt, algo, coverage)
-        for part in spec.split(","):
-            bits = part.strip().split(":")
-            name, typ = bits[0], bits[1]
-            if typ not in FMT:
-                raise SystemExit(f"bad field type {typ!r} in layout")
-            algo = bits[2] if len(bits) > 2 else None
-            cov = bits[3] if len(bits) > 3 else "payload"
-            if algo and algo not in CHECKSUMS:
-                raise SystemExit(f"unknown checksum {algo!r}; choose from {', '.join(CHECKSUMS)}")
-            self.fields.append((name, FMT[typ], algo, cov))
-        self.size = sum(struct.calcsize(f) for _, f, _, _ in self.fields)
-
-    def _pack(self, values):
-        return b"".join(struct.pack(f, values.get(n, 0)) for n, f, _, _ in self.fields)
-
-
-def checksum_value(layout, values, payload):
-    for name, fmt, algo, cov in layout.fields:
-        if algo:
-            if cov == "payload":
-                data = payload
-            else:  # header (checksum field zeroed) + payload
-                data = layout._pack({**values, name: 0}) + payload
-            return name, CHECKSUMS[algo](data) & ((1 << (8 * struct.calcsize(fmt))) - 1)
-    return None, None
-
-
-# Session 4: CmdType identifiers seen in both libapp.so builds. INFERRED to be a
-# fragment-position enum (noCrc* = checksum skipped). Integer values UNKNOWN: map them
-# with --cmd-type from a capture. This only fixes the ORDER of fragments for fragment().
-CMD_TYPE_NAMES = ("start", "middle", "end", "noCrcStart", "noCrcMiddle", "noCrcEnd")
-
-
-def fragment(payload, mtu, layout):
-    """Split a payload into (position, chunk) pieces, assuming each ATT write carries one
-    header + chunk (INFERRED from CmdType names, unverified). The ATT payload is mtu-3 bytes.
-    position is 'start'/'middle'/'end'; a payload that fits gives just [('start', payload)].
-    Map each position to the captured cmdType integer before calling build_frame()."""
-    room = mtu - 3 - layout.size
-    if room <= 0:
-        raise ValueError("mtu too small for header")
-    chunks = [payload[i:i + room] for i in range(0, len(payload), room)] or [b""]
-    if len(chunks) == 1:
-        return [("start", chunks[0])]
-    return [("start", chunks[0])] + [("middle", c) for c in chunks[1:-1]] + [("end", chunks[-1])]
-
-
-def build_frame(layout, cmd_id, cmd_type, payload=b"", version=0):
-    """Header (per --layout, from a capture) + protobuf payload."""
-    if layout is None:
-        raise SystemExit("frame layout unknown: pass --layout from a capture (see `infer`)")
-    vals = {"cmdId": cmd_id, "cmdType": cmd_type, "dataLen": len(payload), "version": version}
-    name, ck = checksum_value(layout, vals, payload)
-    if name:
-        vals[name] = ck
-    return layout._pack(vals) + payload
-
-
-def parse_frame(layout, data):
-    """Split a frame into header dict + payload and verify dataLen/checksum."""
-    if layout is None or len(data) < layout.size:
-        return {"raw": data.hex(" "), "payload": data}
-    vals, off = {}, 0
-    for name, fmt, _, _ in layout.fields:
-        vals[name] = struct.unpack_from(fmt, data, off)[0]
-        off += struct.calcsize(fmt)
-    payload = data[layout.size:]
-    vals["payload"] = payload
-    if "dataLen" in vals:
-        vals["dataLen_ok"] = vals["dataLen"] == len(payload)
-    name, ck = checksum_value(layout, vals, payload)
-    if name:
-        vals["checksum_ok"] = vals[name] == ck
-    return vals
-
-
-def infer(frames):
-    """For each frame try header lengths 1..20: payload must be clean protobuf and the
-    header must contain len(payload) somewhere; then test checksum candidates against
-    every u8/u16/u32 slot. Prints ranked hypotheses -- evidence for --layout, not proof."""
-    from collections import Counter
-    votes = Counter()
-    for fr in frames:
-        print(f"\nframe {fr.hex(' ')} (len {len(fr)})")
-        for h in range(1, min(21, len(fr))):
-            hdr, pl = fr[:h], fr[h:]
-            if not pl or pb_decode(pl) is None:
-                continue
-            lens = [f"{t}@{o}" for t, fmt in FMT.items() for o in range(0, h - struct.calcsize(fmt) + 1)
-                    if struct.unpack_from(fmt, hdr, o)[0] == len(pl)]
-            if not lens:
-                continue
-            cks = []
-            for algo, fn in CHECKSUMS.items():
-                for cov, data in (("payload", pl), ("frame-after-slot", None)):
-                    for t, fmt in FMT.items():
-                        w = struct.calcsize(fmt)
-                        for o in range(0, h - w + 1):
-                            d = pl if data is not None else hdr[:o] + bytes(w) + hdr[o + w:] + pl
-                            if struct.unpack_from(fmt, hdr, o)[0] == fn(d) & ((1 << 8 * w) - 1) and w > 1 or \
-                               (w == 1 and struct.unpack_from(fmt, hdr, o)[0] == fn(d) & 0xFF and algo in ("sum8", "xor8")):
-                                cks.append(f"{algo}/{cov}:{t}@{o}")
-            print(f"  hdr={h:2d} dataLen in {lens} checksum={cks or '-'}")
-            print("    " + pb_pretty(pl).replace("\n", "\n    "))
-            for L in lens:
-                votes[(h, L)] += 1
-            for c in cks:
-                votes[(h, c)] += 1
-    print("\nmost consistent across frames:")
-    for (h, what), n in votes.most_common(10):
-        print(f"  {n}/{len(frames)}  header={h}  {what}")
+            self.parts[key] += data[2:]
+        buf = self.parts[key]
+        want = struct.unpack_from("<I", buf, 6)[0]
+        if len(buf) in (want, want + 2):
+            del self.parts[key]
+            return parse_frame(bytes(buf))
+        return None
 
 
 # ---------------------------------------------------------------- BLE plumbing
@@ -425,7 +452,9 @@ async def scan(_):
             print(d.address, name, ad.rssi, sd)
 
 
-async def session(args, writes=(), dump=False, layout=None):
+async def session(args, writes=(), dump=False, raw=False):
+    """writes: logical Creek frames (fragmented to the link MTU) or, with raw=True,
+    bytes written as-is."""
     from bleak import BleakClient
     dev = await find(args.addr)
     if not dev:
@@ -446,33 +475,37 @@ async def session(args, writes=(), dump=False, layout=None):
         if tx is None:
             sys.exit("no notify characteristic on the vendor service")
 
+        reasm = Reassembler()
+
         def on_notify(_, d):
             d = bytes(d)
             log("NOTIFY", d)
-            if layout is not None:
-                p = parse_frame(layout, d)
-                print("   ", {k: v for k, v in p.items() if k != "payload"})
-                print(pb_pretty(p["payload"], getattr(args, "reply_msg", None), 4))
+            try:
+                fr = reasm.feed(d)
+            except (ValueError, struct.error) as e:
+                print("    unparsed:", e)
+                return
+            if fr is not None:
+                print("   ", {k: v for k, v in fr.items() if k != "payload"})
+                msg = REPLY_MSG.get(fr["cmdId"])
+                print(pb_pretty(fr["payload"], msg, 4))
         await c.start_notify(tx, on_notify)
-        for data in writes:
+        # ATT payload is mtu-3 and a continuation write is tran_mtu+2 bytes long.
+        tran_mtu = max(20, c.mtu_size - 5)
+        for frame in writes:
             if rx is None:
                 sys.exit("no write characteristic (0x0814) on the vendor service")
-            log("WRITE", data, f"-> {rx.uuid[4:8]}")
-            await c.write_gatt_char(rx, data, response=False)
+            for piece in ([frame] if raw else fragment(frame, tran_mtu)):
+                log("WRITE", piece, f"-> {rx.uuid[4:8]}")
+                await c.write_gatt_char(rx, piece, response=False)
         await asyncio.sleep(args.secs)
         await c.stop_notify(tx)
 
 
-# Read-only queries. The request bodies are guesses built from docs/creek.proto field
-# numbers (operate=INQUIRE where an operate field exists); cmdId/cmdType must come from a
-# capture. device-info's reply (protocol_device_info) carries firmware version (fields
-# 2-4) and battery (field 11), so battery/firmware use the same request.
-QUERIES = {
-    "device-info": (b"", "protocol_device_info"),
-    "battery": (b"", "protocol_device_info"),
-    "firmware": (b"", "protocol_device_info"),
-    "connect-status": (pb_encode([(1, 1)]), "protocol_connect_status_inquire_reply"),
-}
+# Read-only queries. device-info is byte-for-byte what FoundationCommand.getDeviceInfo
+# sends (CmdId.device, start, code0, no body). Its reply, protocol_device_info, carries
+# firmware (fields 2-4) and battery (field 11), so battery/firmware are the same request.
+QUERIES = {"device-info": "device", "battery": "device", "firmware": "device"}
 
 
 def read_frames(args):
@@ -483,19 +516,30 @@ def read_frames(args):
 
 
 def selftest():
-    for k, v in CHECK_123456789.items():
-        got = CHECKSUMS[k](b"123456789")
-        assert got == v, (k, hex(got))
-    msg = pb_encode([(2, 1), (3, 4), (6, 0), (11, [(3, 87)]), (12, [(2, "ColorFit")])])
-    assert pb_decode(msg) is not None
-    L = Layout("cmdId:u8,cmdType:u8,dataLen:u16le,checksum:u16le:crc16_modbus,version:u8")
-    fr = build_frame(L, 0x12, 0x01, msg)
-    p = parse_frame(L, fr)
-    assert p["dataLen_ok"] and p["checksum_ok"] and p["payload"] == msg
-    pieces = fragment(bytes(1200), 516, L)
-    assert [k for k, _ in pieces] == ["start", "middle", "end"] and sum(len(c) for _, c in pieces) == 1200
-    print("selftest ok; example (format only, NOT the real layout):", fr.hex(" "))
-    print(pb_pretty(msg, "protocol_device_info"))
+    assert crc16_xmodem(b"123456789") == 0x31C3 and crc16_xmodem(b"") == 0
+    assert crc16_xmodem(b"56789", crc16_xmodem(b"1234")) == 0x31C3   # getNewCRC chaining
+    req = build_frame("device", None, seq=1)
+    assert req.hex(" ") == "c1 01 01 01 00 01 0b 00 00 00 00 00 00", req.hex(" ")
+    h = parse_header(req)
+    assert h["cmdId"] == "device" and h["frameLen"] == 11 and h["cmdType"] == "start"
+    mtu_req = build_frame("mtu", pb_encode([(1, 1)]), seq=1)
+    assert mtu_req.hex(" ") == "c1 01 01 01 00 22 0d 00 00 00 00 08 01", mtu_req.hex(" ")
+    assert crc16_xmodem(mtu_req) == 0x9926
+    big = build_frame("watchDial", bytes(range(256)) * 2, seq=3)
+    pieces = fragment(big, 170)
+    assert [p[0] for p in pieces] == [0xC1, 0xC2, 0xC2, 0xC3] and len(pieces[0]) == 170
+    r = Reassembler()
+    done = [r.feed(p) for p in pieces]
+    assert done[:-1] == [None] * 3 and done[-1]["payload"] == bytes(range(256)) * 2
+    reply = build_header("device", 4, seq=5) + pb_encode([(2, 1), (3, 4)])
+    reply += struct.pack("<H", crc16_xmodem(reply))
+    fr = Reassembler().feed(reply)
+    assert fr["cmdId"] == "device" and fr["trailer_crc"]["le"]
+    assert len(CMD_IDS) == len(CMD_ID_NAMES) == 141
+    assert tran_mtu_from_device(512) == 440 and tran_mtu_from_device(247) == 237
+    print("selftest ok")
+    print("device-info request:", req.hex(" "))
+    print(pb_pretty(pb_encode([(2, 1), (3, 4), (11, [(3, 87)])]), "protocol_device_info"))
 
 
 def main():
@@ -508,56 +552,46 @@ def main():
         s = sub.add_parser(name)
         s.add_argument("--addr")
         s.add_argument("--secs", type=float, default=30 if name in ("listen", "info") else 10)
-        s.add_argument("--layout", help="header SPEC from a capture (enables live decode)")
         if name == "send":
             s.add_argument("hex", help="raw bytes to write to 0x0814 (hex)")
         if name == "query":
             s.add_argument("what", choices=sorted(QUERIES))
-            s.add_argument("--cmd-id", type=lambda x: int(x, 0), required=True)
-            s.add_argument("--cmd-type", type=lambda x: int(x, 0), required=True)
-            s.add_argument("--version", type=lambda x: int(x, 0), default=0)
-            s.add_argument("--payload-hex", help="override the request body")
-            s.add_argument("--i-understand", action="store_true",
-                           help="confirm cmdId/cmdType/layout come from your own capture")
-    for name in ("infer", "decode"):
-        s = sub.add_parser(name)
-        s.add_argument("hex", nargs="*")
-        s.add_argument("--file", help="text file, one hex frame per line ('#' comments)")
-        s.add_argument("--msg", help="SCHEMA message name for payload field names")
-        if name == "decode":
-            s.add_argument("--layout", required=True)
+    s = sub.add_parser("decode")
+    s.add_argument("hex", nargs="*")
+    s.add_argument("--file", help="text file, one hex notification per line ('#' comments)")
+    s.add_argument("--msg", help="SCHEMA message name for the payload (default: by cmdId)")
+    s = sub.add_parser("build")
+    s.add_argument("name", choices=sorted(CMD_IDS))
+    s.add_argument("--payload-hex", help="protobuf body; omit for a header-only request")
+    s.add_argument("--seq", type=lambda x: int(x, 0), default=1)
+    s.add_argument("--tran-mtu", type=int, default=237)
     args = p.parse_args()
 
     if args.cmd == "selftest":
         selftest()
     elif args.cmd == "scan":
         asyncio.run(scan(args))
-    elif args.cmd == "infer":
-        infer(read_frames(args))
     elif args.cmd == "decode":
-        L = Layout(args.layout)
-        for fr in read_frames(args):
-            r = parse_frame(L, fr)
-            print({k: v for k, v in r.items() if k != "payload"})
-            print(pb_pretty(r["payload"], args.msg, 2))
+        r = Reassembler()
+        for d in read_frames(args):
+            fr = r.feed(d)
+            if fr is None:
+                print("(partial or not a Creek command frame)", d.hex(" "))
+                continue
+            print({k: v for k, v in fr.items() if k != "payload"})
+            print(pb_pretty(fr["payload"], args.msg or REPLY_MSG.get(fr["cmdId"]), 2))
+    elif args.cmd == "build":
+        body = None if args.payload_hex is None else bytes.fromhex(args.payload_hex)
+        for piece in fragment(build_frame(args.name, body, seq=args.seq), args.tran_mtu):
+            print(piece.hex(" "))
     elif args.cmd in ("listen", "info"):
-        asyncio.run(session(args, dump=args.cmd == "info",
-                            layout=Layout(args.layout) if args.layout else None))
+        asyncio.run(session(args, dump=args.cmd == "info"))
     elif args.cmd == "query":
-        if not args.i_understand or not args.layout:
-            sys.exit("query needs --layout and --i-understand: cmdId/cmdType/header layout are NOT "
-                     "known statically (docs/protocol.md UNKNOWNS); take them from a capture.")
-        body, args.reply_msg = QUERIES[args.what]
-        if args.payload_hex is not None:
-            body = bytes.fromhex(args.payload_hex)
-        L = Layout(args.layout)
-        frame = build_frame(L, args.cmd_id, args.cmd_type, body, args.version)
-        asyncio.run(session(args, writes=[frame], layout=L))
+        asyncio.run(session(args, writes=[build_frame(QUERIES[args.what])]))
     else:  # send
         if not args.unsafe:
             sys.exit("refusing to send raw bytes without --unsafe (see docs/protocol.md)")
-        asyncio.run(session(args, writes=[bytes.fromhex(args.hex)],
-                            layout=Layout(args.layout) if args.layout else None))
+        asyncio.run(session(args, writes=[bytes.fromhex(args.hex)], raw=True))
 
 
 if __name__ == "__main__":
