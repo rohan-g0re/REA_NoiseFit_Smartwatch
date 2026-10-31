@@ -1,0 +1,18 @@
+{
+  "item": [
+    {
+      "name": "time",
+      "format": "png"
+    },
+    {
+      "name": "day",
+      "format": "png"
+    }
+  ],
+  "fade_item": [
+    {
+      "name": "Fade/Time",
+      "format": "png"
+    }
+  ]
+}
