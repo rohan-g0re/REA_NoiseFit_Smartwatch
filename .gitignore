@@ -27,3 +27,6 @@ assets/
 
 # derived build output (regenerate with scripts/app_build.py)
 samples/claude_app/out/
+
+# raw files pulled off the watch (vendor bundles) -> branch watch-dump only
+watch-dump/
