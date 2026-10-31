@@ -43,6 +43,12 @@ Commands (read-only unless --i-understand):
     call NAME [JSON|hex:..]        raw uRPC call                                  -- requires --i-understand
     timesync                       time_sync_svc with this PC's clock             -- requires --i-understand
     account UUID                   intent 20700 ACCOUNT_SET_ID to com.realthread.Settings -- requires --i-understand
+    pull REMOTE [LOCAL]            fetch a file off the watch (is_dir/open/lseek/read_by_offset/close); a dir prints lsdir
+    activate [UUID]                on-device bind: 20700 ACCOUNT_SET_ID (self-minted UUID) + SystemStorage cameraDisplay=1,
+                                   then re-read device_info.activation_time                -- requires --i-understand
+    activate --local --field K=V   write the gate field directly via --store (settings|systemstorage|dcm), no account
+                                     --store S   setter to use (default settings)
+                                   -- requires --i-understand
 
 stdlib only; pyserial for --serial, bleak for --ble. Windows-friendly (no uvloop, no signals).
 """
@@ -369,6 +375,13 @@ APP_SETTINGS = "com.realthread.Settings"
 INTENT_SETTING_BATTERY = 20300
 INTENT_ACCOUNT_SET_ID = 20700
 
+# File ops (urpc/services/file.py): open flags + lseek whence
+O_RDONLY = 0
+SEEK_SET, SEEK_END = 0, 2
+# A self-minted, cloud-free account id for `activate`. The watch never verifies this against Noise cloud (no crypto
+# on the link, accountUuid travels as an opaque string); any stable string works. See docs/activation-flow.md.
+DEFAULT_LOCAL_UUID = "0cc1a0de-c0de-4ba1-8000-000000000001"
+
 
 def app_msg_envelope(app: str, text: bytes, timestamp_ms: int, index: int | None = None, total: int | None = None):
     total = len(text) if total is None else total
@@ -594,6 +607,76 @@ class Session:
     async def ping(self) -> list:
         return await self.ffi("_ping", arg(U8, 0xFF), timeout=2)
 
+    # file read (pull) -- urpc/services/file.py FileSvc.__data_read: is_dir -> open(RDONLY) -> lseek(END) for size
+    # -> lseek(SET) -> read_by_offset loop (n = min(remaining, block_size-58)) -> close.
+    async def is_dir(self, remote: str, timeout: float = 5.0) -> int:
+        """0 = missing, 1 = directory, 2 = file (file.py is_dir / path.py:178)."""
+        r = await self.ffi("is_dir", arg_str(remote, nul=True), timeout=timeout)
+        return r[0] if r else 0
+
+    async def read_file(self, remote: str, timeout: float = 20.0) -> tuple[bytes, int]:
+        r = await self.ffi("open", arg_str(remote, nul=True), arg(U32, O_RDONLY), timeout=timeout)
+        fd = r[0] if r else 0
+        sfd = fd - (1 << 32) if fd >= (1 << 31) else fd       # ffi ret is unsigned; a negative fd is an error
+        if sfd < 0:
+            raise UrpcError(f"open({remote!r}) failed (fd={sfd})")
+        try:
+            size = (await self.ffi("lseek", arg(U32, fd), arg(U32, 0), arg(U32, SEEK_END), timeout=timeout))[0]
+            await self.ffi("lseek", arg(U32, fd), arg(U32, 0), arg(U32, SEEK_SET), timeout=timeout)
+            step = max(16, self.block_size - 58)              # push.py FileSvc(rpc, block_size - 58)
+            out, off = bytearray(), 0
+            while off < size:
+                n = min(step, size - off)
+                r = await self.ffi("read_by_offset", arg(U32, fd), arg(U32, off),
+                                    arg(U8 | ARRAY | EDITABLE, [0] * n), arg(U32, n), timeout=timeout)
+                nread = r[0] if r else 0
+                data = r[1] if len(r) > 1 else b""
+                if nread <= 0:
+                    break
+                out += bytes(data)[:nread]
+                off += nread
+            return bytes(out), size
+        finally:
+            try:
+                await self.ffi("close", arg(U32, fd), timeout=timeout)
+            except UrpcError:
+                pass
+
+    async def device_info_json(self, timeout: float = 3.0) -> dict:
+        try:
+            di = json.loads((await self.exec_svc("device_info", timeout=timeout)).decode("utf-8", "replace"))
+        except Exception:
+            return {}
+        return di.get("values", di) if isinstance(di, dict) else {}
+
+    async def activation_time(self, timeout: float = 3.0):
+        return (await self.device_info_json(timeout)).get("activation_time")
+
+    async def set_fields(self, store: str, fields: dict, pool: str = "health", timeout: float = 3.0) -> bytes:
+        """Direct uRPC state write, no account/cloud. store in {systemstorage, settings, dcm}
+        (wearable/system_storage.py:20 / settings.py:21 / dcm.py:36)."""
+        if store == "systemstorage":
+            return await self.exec_svc("svc_systemstorage_set", json.dumps({"values": fields}).encode(), timeout=timeout)
+        if store == "settings":
+            return await self.exec_svc("svc_settings_set", json.dumps(fields).encode(), timeout=timeout)
+        if store == "dcm":
+            return await self.exec_svc("svc_dcm_set", json.dumps({"values": fields, "pool": pool}).encode(), timeout=timeout)
+        raise UrpcError(f"unknown store {store!r}")
+
+    async def activate(self, account_uuid: str, camera_display: bool = True, timeout: float = 6.0) -> dict:
+        """The purely-on-device, no-cloud bind NoiseFit performs: app message intent 20700 ACCOUNT_SET_ID to
+        com.realthread.Settings with an (arbitrary) accountUuid string, then SystemStorage {"cameraDisplay":1}.
+        The 20700 handler and the activation gate live in the watch's compiled Settings/launcher .prc, so whether
+        this clears the Add-Device screen is confirmed only on hardware. See docs/activation-flow.md."""
+        res = {"account_uuid": account_uuid, "activation_time_before": await self.activation_time()}
+        res["account_set_id_reply"] = await self.app_message(APP_SETTINGS, INTENT_ACCOUNT_SET_ID,
+                                                             {"accountUuid": account_uuid}, timeout=timeout)
+        if camera_display:
+            cam = await self.set_fields("systemstorage", {"cameraDisplay": 1})
+            res["cameraDisplay_set"] = cam.decode("utf-8", "replace") if cam else ""
+        res["activation_time_after"] = await self.activation_time()
+        return res
+
 
 # --------------------------------------------------------------------------------------------------------------------
 # Transports
@@ -816,7 +899,7 @@ async def run(a):
                 print(f"\nauto-detect failed: {e}")
         return
 
-    gated = {"call", "timesync", "account"}
+    gated = {"call", "timesync", "account", "activate"}
     if a.cmd in gated and not a.i_understand:
         raise SystemExit(f"'{a.cmd}' writes to the watch; re-run with --i-understand")
 
@@ -854,6 +937,40 @@ async def run(a):
         elif a.cmd == "account":
             r = await sess.app_message(APP_SETTINGS, INTENT_ACCOUNT_SET_ID, {"accountUuid": a.rest[1]})
             print(json.dumps(r, indent=2, ensure_ascii=False))
+        elif a.cmd == "pull":
+            remote = a.path
+            kind = await sess.is_dir(remote)
+            if kind == 0:
+                raise SystemExit(f"{remote!r} not found on watch")
+            if kind == 1:
+                print(f"# {remote} is a directory; listing (pull individual files):")
+                print(pretty(await sess.exec_svc("lsdir_svc", (remote.rstrip('/') + "\0").encode(), timeout=5)))
+            else:
+                import hashlib
+                data, size = await sess.read_file(remote)
+                out = a.data or remote.rstrip('/').rsplit('/', 1)[-1] or "pulled.bin"
+                with open(out, "wb") as f:
+                    f.write(data)
+                print(f"# pulled {remote} -> {out}  ({len(data)}/{size} bytes, sha1 {hashlib.sha1(data).hexdigest()})")
+        elif a.cmd == "activate":
+            if a.local:
+                if not a.field:
+                    raise SystemExit("activate --local needs --field KEY=VALUE (the on-device gate field is in the "
+                                     "compiled launcher .prc; pull /system/apps/launcher/app.prc to find it). "
+                                     "See docs/activation-flow.md.")
+                fields = {}
+                for kv in a.field:
+                    k, _, v = kv.partition("=")
+                    fields[k] = int(v) if v.lstrip("-").isdigit() else v
+                print(f"# before: activation_time = {await sess.activation_time()!r}")
+                r = await sess.set_fields(a.store, fields, pool=a.pool)
+                print(f"# wrote {a.store} {fields}; reply = {r!r}")
+                print(f"# after:  activation_time = {await sess.activation_time()!r}")
+            else:
+                uuid = a.name or DEFAULT_LOCAL_UUID
+                res = await sess.activate(uuid, camera_display=not a.no_camera_display)
+                print(json.dumps(res, indent=2, ensure_ascii=False,
+                                 default=lambda b: b.hex() if isinstance(b, (bytes, bytearray)) else str(b)))
         elif a.cmd == "ls":
             print(pretty(await sess.exec_svc("lsdir_svc", (a.path + "\0").encode(), timeout=5)))
         elif a.cmd == "caps":
@@ -894,7 +1011,31 @@ async def _loopback() -> dict:
     expectations), and for an app message to 'launcher' calls back the phone's msg_send_ubjson service."""
     loop = asyncio.get_event_loop()
     wparser, wfid, wpkt = FrameParser(), FrameIdGen(), [100]
+    wstate = {"activation_time": "None", "cameraDisplay": 0}
+    wfile = bytes(range(37)) * 3                          # 111-byte fake /system/apps/launcher/app.prc
     sess: Session
+
+    def req_args(raw: bytes) -> list:
+        """Parse an FFI *request* arg list. Unlike a reply, an EDITABLE array carries only its length header (no
+        data), so record its requested length instead of swallowing the following args. The real watch's native
+        parser behaves the same way; the client's parse_args is only ever used on replies (arrays with data)."""
+        out, i = [], 0
+        while i < len(raw):
+            t = raw[i]
+            w = t & 0x0F or 1
+            i += 1
+            if t & ARRAY:
+                n = int.from_bytes(raw[i:i + 2], "little")
+                i += 2
+                if t & EDITABLE:
+                    out.append(n)
+                else:
+                    out.append(bytes(raw[i:i + n]))
+                    i += n
+            else:
+                out.append(int.from_bytes(raw[i:i + w], "little"))
+                i += w
+        return out
 
     def watch_send(payload: bytes):
         fr = mcf_frame(payload, wfid())
@@ -913,22 +1054,46 @@ async def _loopback() -> dict:
             z = body.find(0)
             name, inp = body[:z].decode(), body[z + 2:]
             if name == "ffi":
-                a = parse_args(inp)
+                a = req_args(inp)
                 fn = a[0].decode()
                 if fn == "_link_up":
                     rsp(pkt, arg(U32, 0))
                 elif fn == "_dev_info":
                     val = {"udbd.mtu\0": b"4096", "udbd.ver\0": b"2.4.5", "udbd.zlib.decompress\0": b"1"}[a[1].decode()]
                     rsp(pkt, arg(U32, len(val)) + arg(U8 | ARRAY, val))
+                elif fn == "is_dir":
+                    path = a[1].rstrip(b"\0").decode()
+                    rsp(pkt, arg(U32, 2 if path.endswith("app.prc") else 1))     # 2 = file, 1 = dir
+                elif fn == "open":
+                    rsp(pkt, arg(U32, 3))                 # fd = 3
+                elif fn == "lseek":
+                    fd, off, whence = a[1], a[2], a[3]
+                    rsp(pkt, arg(U32, len(wfile) if whence == SEEK_END else off))
+                elif fn == "read_by_offset":
+                    fd, off, n = a[1], a[2], a[4]
+                    chunk_ = wfile[off:off + min(n, 16)]  # watch may return a partial read; exercise the loop
+                    rsp(pkt, arg(U32, len(chunk_)) + arg(U8 | ARRAY, chunk_))
+                elif fn == "close":
+                    rsp(pkt, arg(U32, 0))
+                else:
+                    rsp(pkt, b"")
             elif name == "_link_up2":
                 rsp(pkt, b"ok")
             elif name == "device_info":
-                rsp(pkt, b'{"model":"fake"}')
+                rsp(pkt, json.dumps({"model": "fake", "activation_time": wstate["activation_time"]}).encode())
+            elif name == "svc_systemstorage_set":
+                wstate.update(json.loads(inp.rstrip(b"\0").decode()).get("values", {}))
+                rsp(pkt, b"ok")
             elif name == "msg_recv_ubjson":
                 env = ubjson_loadb(inp)
                 msg = json.loads(env["body"]["content"]["msg"])
                 rsp(pkt, ubjson_dumpb(APP_SEND_MSG_SUCCESS))
-                reply = {"intent": msg["intent"], "data": {"battery": 87, "chargeState": 1}, "taskId": msg["taskId"]}
+                if msg["intent"] == INTENT_ACCOUNT_SET_ID:
+                    wstate["activation_time"] = "2026-01-02T03:04:05"     # watch flips the gate on ACCOUNT_SET_ID
+                    data = {"state": 0}
+                else:
+                    data = {"battery": 87, "chargeState": 1}
+                reply = {"intent": msg["intent"], "data": data, "taskId": msg["taskId"]}
                 m = ubjson_dumpb(json.dumps(reply))
                 back = {"from": "launcher", "to": "phone", "body": {"tag": "message", "content": {
                     "app": "local.control", "total": len(m), "msg": m, "index": len(m), "timestamp": 1}}}
@@ -940,9 +1105,12 @@ async def _loopback() -> dict:
 
     sess = Session(write, SPP_NTU - 5, False, SPP_NTU)
     info = await sess.link_up()
-    di = json.loads(await sess.exec_svc("device_info", timeout=1))
+    di = json.loads(await sess.exec_svc("device_info", timeout=1))       # before activate: activation_time "None"
     bat = await sess.app_message(APP_LAUNCHER, INTENT_SETTING_BATTERY, {}, timeout=2)
-    return {"ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat}
+    act = await sess.activate("TEST-UUID", timeout=2)
+    pulled, psize = await sess.read_file("/system/apps/launcher/app.prc", timeout=2)
+    return {"ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat,
+            "act": act, "pulled": pulled, "psize": psize}
 
 
 def selftest() -> int:
@@ -994,13 +1162,28 @@ def selftest() -> int:
     check("ubjson roundtrip", ubjson_loadb(ubjson_dumpb(env)), env)
     check("ubjson 205", ubjson_dumpb(205), b"U\xcd")
 
-    # End-to-end loopback against a fake watch (link-up, device_info, battery via launcher app message)
+    # FFI request framing for the file-read (pull) path: an EDITABLE array sends its length header only.
+    check("editable array header-only", arg(U8 | ARRAY | EDITABLE, [0] * 4).hex(" "), "c1 04 00")
+    rbo = ffi_input("read_by_offset", arg(U32, 3), arg(U32, 0), arg(U8 | ARRAY | EDITABLE, [0] * 4), arg(U32, 4))
+    check("read_by_offset ffi body", rbo.hex(" "),
+          "81 0e 00 " + b"read_by_offset".hex(" ") + " 04 03 00 00 00 04 00 00 00 00 c1 04 00 04 04 00 00 00")
+    check("open ffi body", ffi_input("open", arg_str("/a\0"), arg(U32, 0)).hex(" "),
+          "81 04 00 " + b"open".hex(" ") + " 81 03 00 " + b"/a\0".hex(" ") + " 04 00 00 00 00")
+
+    # End-to-end loopback against a fake watch: link-up, device_info, battery, activate (20700 + cameraDisplay),
+    # and a multi-chunk file read (pull).
     got_e2e = asyncio.run(_loopback())
     check("loopback link-up ver", got_e2e["ver"], "2.4.5")
     check("loopback block_size", got_e2e["block"], 4096)
-    check("loopback device_info", got_e2e["info"], {"model": "fake"})
+    check("loopback device_info", got_e2e["info"], {"model": "fake", "activation_time": "None"})
     check("loopback battery", got_e2e["battery"], {"intent": 20300, "data": {"battery": 87, "chargeState": 1},
                                                    "taskId": 1})
+    check("loopback activate before", got_e2e["act"]["activation_time_before"], "None")
+    check("loopback activate after", got_e2e["act"]["activation_time_after"], "2026-01-02T03:04:05")
+    check("loopback activate reply.data", got_e2e["act"]["account_set_id_reply"]["data"], {"state": 0})
+    check("loopback activate cameraDisplay", got_e2e["act"]["cameraDisplay_set"], "ok")
+    check("loopback pull bytes", got_e2e["pulled"], bytes(range(37)) * 3)
+    check("loopback pull size", got_e2e["psize"], 111)
 
     print("\nselftest", "OK" if ok else "FAILED")
     return 0 if ok else 1
@@ -1010,7 +1193,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["selftest", "scan", "gatt", "linkup", "info", "version", "dials", "apps", "ls",
                                     "caps", "call", "timesync", "env", "battery", "listen", "steps",
-                                    "account"])
+                                    "account", "pull", "activate"])
     ap.add_argument("addr", nargs="?", help="BT MAC (with --rfcomm or --ble); omit with --serial")
     ap.add_argument("rest", nargs="*", help="ls: PATH; call: NAME [JSON|hex:..]")
     ap.add_argument("--service", help="vendor service UUID (16-bit like 0800 or full)")
@@ -1026,6 +1209,14 @@ def main(argv=None):
     ap.add_argument("--seconds", type=float, default=30.0, help="listen duration")
     ap.add_argument("--timeout", type=float, default=10.0)
     ap.add_argument("--i-understand", action="store_true", help="allow commands that change watch state")
+    ap.add_argument("--local", action="store_true", help="activate: write the on-device gate field directly "
+                                                         "(--field), no account/cloud app message")
+    ap.add_argument("--field", action="append", metavar="KEY=VALUE", help="activate --local: field(s) to write")
+    ap.add_argument("--store", choices=["systemstorage", "settings", "dcm"], default="settings",
+                    help="activate --local: which setter (default settings)")
+    ap.add_argument("--pool", default="health", help="activate --local --store dcm: DCM pool (default health)")
+    ap.add_argument("--no-camera-display", action="store_true",
+                    help="activate: skip the trailing SystemStorage {cameraDisplay:1} write")
     ap.add_argument("-v", "--verbose", action="store_true", help="hexdump every chunk")
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
@@ -1043,6 +1234,10 @@ def main(argv=None):
         ap.error("account UUID required")
     if a.cmd == "call" and not a.name:
         ap.error("call NAME required")
+    if a.cmd == "pull" and len(a.rest) < 2:
+        ap.error("pull REMOTE [LOCAL] required (e.g. pull /system/apps/com.realthread.Calculator/app.prc)")
+    if a.cmd == "activate" and a.local and not a.field:
+        ap.error("activate --local needs --field KEY=VALUE (see docs/activation-flow.md)")
     asyncio.run(run(a))
     return 0
 

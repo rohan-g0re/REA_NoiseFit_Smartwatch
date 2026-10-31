@@ -24,3 +24,6 @@ libflutter.so
 
 # generated watch-face media (published in rohan-g0re/watch-faces)
 assets/
+
+# derived build output (regenerate with scripts/app_build.py)
+samples/claude_app/out/
