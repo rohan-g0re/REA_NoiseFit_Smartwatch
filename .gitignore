@@ -21,3 +21,6 @@ jadx*/
 *.apk
 libapp.so
 libflutter.so
+
+# generated watch-face media (published in rohan-g0re/watch-faces)
+assets/
