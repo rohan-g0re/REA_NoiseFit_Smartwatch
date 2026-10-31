@@ -1,0 +1,1051 @@
+#!/usr/bin/env python3
+"""dfuture_client.py - PC client for the owner's DFUTURE / RT-Thread PersimWear watch
+(Noise ColorFit Pro 6 Max, onboarding QR type=dfuture).
+
+Protocol (see docs/dfuture-protocol.md, recovered from NoiseFit 5.4.8 assets/python/{mcf,urpc,wearable}):
+
+    MCF link frame   FC | len16 BE (whole frame) | frameId | 00 | payload | CRC16/MODBUS BE | CF
+                     CRC over frame[1:-3] (len..end of payload), written HIGH byte first.
+                     The whole frame is sliced into raw (ntu-5)-byte writes; no per-chunk header.
+    trans            payload[0] = protocol: 1 = D2D (2 = ARP, 3 = USER unused)
+    D2D              [src, dst, pktId, info] + body; info = type<<6 | need_ack<<5 | need_rsp<<4 | prio<<2
+                     type REQ=0 RSP=1 ACK=2 BCAST=3; phone did=0, watch daemon did=1.
+                     Replies reuse pktId with src/dst swapped.
+    uRPC request     name UTF-8 | 00 | ver(=1) | input
+    uRPC reply       raw output bytes (empty = service not found, except for "ffi")
+    FFI              svc "ffi", input = Arg(U8|ARRAY, func_name) + args...
+                     Arg = type | [len16 LE if ARRAY] | value LE  (U8=1 U16=2 U32=4, ARRAY=0x80, EDITABLE=0x40;
+                     EDITABLE args send header only). Reply = ret Arg + edited args in order.
+    link-up          ffi "_link_up"  ->  svc "_link_up2" {"version": 66560}  ->  ffi _dev_info x3
+
+Transport [C, NoiseFit DFutureConnectHandler + BluetoothProfileSPP]: NoiseFit talks to this watch over **Bluetooth
+Classic SPP** (RFCOMM, service UUID 00001101), bonded first; ntu is a hard-coded 999 -> frames sliced into 994 bytes.
+The ff02/ff03 chars in the config are ignored on SPP. A BLE GATT path (service 0x0800, 0x0814 rx / 0x0813 tx seen in
+docs/gatt-dump.txt) is kept as an experimental --ble option with auto-detect + --service/--rx/--tx overrides.
+
+    Windows: pair the watch in Settings > Bluetooth, open "More Bluetooth settings" > COM Ports, note the
+             Outgoing port for the watch, then:  python dfuture_client.py --serial COM5 linkup
+    Linux:   sdptool browse <MAC> (find the Serial Port channel), then: dfuture_client.py --rfcomm 1 <MAC> linkup
+
+Commands (read-only unless --i-understand):
+    selftest                       offline: CRC/frame/UBJSON vectors, link-up hexdump, fake-watch loopback
+    scan / gatt ADDR               BLE scan / GATT enumeration with auto-detect result (BLE only)
+    linkup                         link-up, print udbd.ver / udbd.mtu / udbd.zlib.decompress
+    info                           device_info (JSON)
+    env [KEY...]                   svc_env_get device_* keys + svc_systemstorage_get systemVersion
+    version                        svc_ota_get_version
+    steps                          svc_dcm_get pool "health" target.steps/calorie/distance (today's totals [I])
+    battery                        app message intent 20300 to watch app "launcher" -> {battery, chargeState}
+    dials / apps                   svc_dial_info + svc_dial_get_current / svc_user_app_installed_info
+    ls PATH                        lsdir_svc
+    caps                           probe known uRPC service names (no enumeration call exists in the SDK)
+    listen                         print watch-initiated app messages for --seconds
+    call NAME [JSON|hex:..]        raw uRPC call                                  -- requires --i-understand
+    timesync                       time_sync_svc with this PC's clock             -- requires --i-understand
+    account UUID                   intent 20700 ACCOUNT_SET_ID to com.realthread.Settings -- requires --i-understand
+
+stdlib only; pyserial for --serial, bleak for --ble. Windows-friendly (no uvloop, no signals).
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+
+# --------------------------------------------------------------------------------------------------------------------
+# CRC16 / MODBUS  (mcf/mcf_utils.py __py_calculate_crc16; native wearservice_crc.crc16 identical)
+# --------------------------------------------------------------------------------------------------------------------
+
+
+def crc16_modbus(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# MCF link (mcf/link/char_dev.py)
+# --------------------------------------------------------------------------------------------------------------------
+HEAD, TAIL = 0xFC, 0xCF
+
+
+class FrameIdGen:
+    """Global u8 counter, pre-incremented: first frame carries 0x01 (char_dev/link.py gen_frame_id)."""
+
+    def __init__(self, start: int = 0):
+        self.v = start & 0xFF
+
+    def __call__(self) -> int:
+        self.v = (self.v + 1) & 0xFF
+        return self.v
+
+
+def mcf_frame(payload: bytes, frame_id: int) -> bytes:
+    n = len(payload) + 8
+    body = bytes([(n >> 8) & 0xFF, n & 0xFF, frame_id & 0xFF, 0x00]) + payload
+    c = crc16_modbus(body)
+    return bytes([HEAD]) + body + bytes([(c >> 8) & 0xFF, c & 0xFF, TAIL])
+
+
+def chunk(frame: bytes, size: int) -> list[bytes]:
+    if size <= 0:
+        return [frame]
+    return [frame[i:i + size] for i in range(0, len(frame), size)]
+
+
+class FrameParser:
+    """Reassembles FC..CF frames from arbitrary notification slices (length + CRC driven, resyncs on junk)."""
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.bad_crc = 0
+
+    def feed(self, data: bytes) -> list[bytes]:
+        """Returns a list of MCF payloads (bytes after the 00 byte, before the CRC)."""
+        self.buf += data
+        out = []
+        while True:
+            i = self.buf.find(HEAD)
+            if i < 0:
+                self.buf.clear()
+                break
+            if i:
+                del self.buf[:i]
+            if len(self.buf) < 3:
+                break
+            n = (self.buf[1] << 8) | self.buf[2]
+            if n < 8 or n > 0xFFFF:
+                del self.buf[:1]
+                continue
+            if len(self.buf) < n:
+                break
+            fr = bytes(self.buf[:n])
+            if fr[-1] != TAIL or crc16_modbus(fr[1:-3]) != ((fr[-3] << 8) | fr[-2]):
+                self.bad_crc += 1
+                del self.buf[:1]
+                continue
+            del self.buf[:n]
+            out.append(fr[5:-3])
+        return out
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# trans + D2D (mcf/trans/trans.py, d2d.py)
+# --------------------------------------------------------------------------------------------------------------------
+PROTO_D2D = 1
+REQ, RSP, ACK, BCAST = 0, 1, 2, 3
+PHONE_DID, WATCH_DID = 0, 1
+
+
+def d2d_pack(src: int, dst: int, pkt_id: int, typ: int, need_ack: bool, need_rsp: bool, body: bytes,
+             prio: int = 0) -> bytes:
+    info = (typ << 6) | (int(need_ack) << 5) | (int(need_rsp) << 4) | ((prio & 3) << 2)
+    return bytes([PROTO_D2D, src, dst, pkt_id & 0xFF, info]) + body
+
+
+def d2d_unpack(payload: bytes):
+    if len(payload) < 5 or payload[0] != PROTO_D2D:
+        return None
+    info = payload[4]
+    return dict(src=payload[1], dst=payload[2], pkt_id=payload[3], type=info >> 6,
+                need_ack=bool(info & 0x20), need_rsp=bool(info & 0x10), body=bytes(payload[5:]))
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# uRPC + FFI (urpc/src/urpc.py, ffi.py)
+# --------------------------------------------------------------------------------------------------------------------
+U8, U16, U32, ARRAY, EDITABLE = 0x01, 0x02, 0x04, 0x80, 0x40
+
+
+def urpc_req(name: str, inp: bytes = b"", ver: int = 1) -> bytes:
+    return name.encode() + b"\x00" + bytes([ver]) + bytes(inp)
+
+
+def arg(typ: int, value=0) -> bytes:
+    w = typ & 0x0F
+    out = bytes([typ])
+    if typ & ARRAY:
+        vals = list(value)
+        out += (len(vals) * w).to_bytes(2, "little")
+        if not typ & EDITABLE:
+            out += b"".join(int(v).to_bytes(w, "little") for v in vals)
+    elif not typ & EDITABLE:
+        out += int(value).to_bytes(w, "little")
+    return out
+
+
+def arg_str(s: str, nul: bool = False) -> bytes:
+    return arg(U8 | ARRAY, (s + ("\0" if nul else "")).encode())
+
+
+def ffi_input(func: str, *args: bytes) -> bytes:
+    return arg_str(func) + b"".join(args)
+
+
+def parse_args(raw: bytes) -> list:
+    """Parse a reply's Arg list. Uses the len16 field for arrays (the shipped Python ignores it and swallows the
+    rest of the buffer; for a reply whose last Arg is the only array this is equivalent)."""
+    out, i = [], 0
+    while i < len(raw):
+        t = raw[i]
+        w = t & 0x0F or 1
+        i += 1
+        if t & ARRAY:
+            n = int.from_bytes(raw[i:i + 2], "little")
+            i += 2
+            data = raw[i:i + n]
+            i += n
+            out.append(bytes(data) if w == 1 else [int.from_bytes(data[k:k + w], "little")
+                                                    for k in range(0, len(data), w)])
+        else:
+            out.append(int.from_bytes(raw[i:i + w], "little"))
+            i += w
+    return out
+
+
+UDBD_SERVER_VER_NUM = 0x10400  # wearable/__init__.py
+
+
+def linkup_requests() -> list[tuple[str, bytes]]:
+    """(svc name, input) in the order wearable/boot/service.py daemon_init_for_server sends them."""
+    dev = lambda key: ffi_input("_dev_info", arg_str(key, nul=True), arg(U8 | ARRAY | EDITABLE, range(32)))
+    return [
+        ("ffi", ffi_input("_link_up")),
+        ("_link_up2", json.dumps({"version": UDBD_SERVER_VER_NUM}).encode()),
+        ("ffi", dev("udbd.zlib.decompress")),
+        ("ffi", dev("udbd.mtu")),
+        ("ffi", dev("udbd.ver")),
+    ]
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Minimal UBJSON (byte-compatible with the py-ubjson 0.16 encoder vendored in assets/python/ubjson, defaults:
+# no container counts, float64; bytes -> "[$U#" + len + raw)
+# --------------------------------------------------------------------------------------------------------------------
+import struct as _st
+
+
+def _ub_int(v: int) -> bytes:
+    if 0 <= v < 256:
+        return b"U" + bytes([v])
+    if -128 <= v < 0:
+        return b"i" + _st.pack(">b", v)
+    if -2 ** 15 <= v < 2 ** 15:
+        return b"I" + _st.pack(">h", v)
+    if -2 ** 31 <= v < 2 ** 31:
+        return b"l" + _st.pack(">i", v)
+    return b"L" + _st.pack(">q", v)
+
+
+def _ub_len(n: int) -> bytes:
+    return _ub_int(n)
+
+
+def ubjson_dumpb(o) -> bytes:
+    if o is None:
+        return b"Z"
+    if o is True:
+        return b"T"
+    if o is False:
+        return b"F"
+    if isinstance(o, int):
+        return _ub_int(o)
+    if isinstance(o, float):
+        return b"D" + _st.pack(">d", o)
+    if isinstance(o, str):
+        e = o.encode()
+        return (b"C" + e) if len(e) == 1 else (b"S" + _ub_len(len(e)) + e)
+    if isinstance(o, (bytes, bytearray)):
+        return b"[$U#" + _ub_len(len(o)) + bytes(o)
+    if isinstance(o, dict):
+        out = b"{"
+        for k, v in o.items():
+            kb = k.encode()
+            out += _ub_len(len(kb)) + kb + ubjson_dumpb(v)
+        return out + b"}"
+    if isinstance(o, (list, tuple)):
+        return b"[" + b"".join(ubjson_dumpb(v) for v in o) + b"]"
+    raise TypeError(type(o))
+
+
+_UB_FIX = {b"i": ">b", b"U": ">B", b"I": ">h", b"l": ">i", b"L": ">q", b"d": ">f", b"D": ">d"}
+
+
+def ubjson_loadb(b: bytes):
+    pos = [0]
+
+    def rd(n):
+        s = b[pos[0]:pos[0] + n]
+        if len(s) < n:
+            raise ValueError("ubjson: truncated")
+        pos[0] += n
+        return s
+
+    def num(m):
+        f = _UB_FIX[m]
+        return _st.unpack(f, rd(_st.calcsize(f)))[0]
+
+    def length():
+        m = rd(1)
+        return num(m)
+
+    def val(m=None):
+        m = m or rd(1)
+        while m == b"N":
+            m = rd(1)
+        if m == b"Z":
+            return None
+        if m == b"T":
+            return True
+        if m == b"F":
+            return False
+        if m in _UB_FIX:
+            return num(m)
+        if m == b"C":
+            return rd(1).decode()
+        if m in (b"S", b"H"):
+            s = rd(length()).decode()
+            return s if m == b"S" else float(s)
+        if m == b"[":
+            typ = cnt = None
+            if b[pos[0]:pos[0] + 1] == b"$":
+                rd(1)
+                typ = rd(1)
+            if b[pos[0]:pos[0] + 1] == b"#":
+                rd(1)
+                cnt = length()
+            if typ == b"U" and cnt is not None:
+                return bytes(rd(cnt))
+            out = []
+            if cnt is not None:
+                for _ in range(cnt):
+                    out.append(val(typ))
+                return out
+            while True:
+                nm = rd(1)
+                if nm == b"]":
+                    return out
+                out.append(val(nm))
+        if m == b"{":
+            typ = cnt = None
+            if b[pos[0]:pos[0] + 1] == b"$":
+                rd(1)
+                typ = rd(1)
+            if b[pos[0]:pos[0] + 1] == b"#":
+                rd(1)
+                cnt = length()
+            out = {}
+            while True:
+                if cnt is not None and len(out) == cnt:
+                    return out
+                if cnt is None and b[pos[0]:pos[0] + 1] == b"}":
+                    rd(1)
+                    return out
+                k = rd(length()).decode()
+                out[k] = val(typ)
+        raise ValueError(f"ubjson: bad marker {m!r} at {pos[0] - 1}")
+
+    return val()
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# App messages (wearable/user_app.py service_app_msg_recv_ubjson; wearable/boot/service.py msg_send_ubjson)
+# Phone -> watch app:  uRPC "msg_recv_ubjson" (fw > 2.4.2), input = ubjson({"from":"phone","to":APP,
+#   "body":{"tag":"message","content":{"app":APP,"total":N,"msg":<bytes of JSON text>,"index":sent,"timestamp":ms}}})
+#   reply ubjson int, 205 (b"U\xcd") = accepted.  Older fw: ffi "msg_recv"(Arg(U8|ARRAY, json+NUL), Arg(U32, len)).
+# Watch app -> phone: watch calls phone service "msg_send_ubjson" with the same envelope, content.app=="local.control"
+#   for the health app, content.msg = ubjson-encoded message; phone replies 1 byte 0xCD (205).
+# NoiseFit message text: {"intent": N, "data": {...}, "taskId": T}  (T 1..65535 when a reply is wanted, -1 otherwise)
+# --------------------------------------------------------------------------------------------------------------------
+APP_SEND_MSG_SUCCESS = 205
+APP_SEND_MSG_FAILED = 204
+APP_LAUNCHER = "launcher"
+APP_SETTINGS = "com.realthread.Settings"
+INTENT_SETTING_BATTERY = 20300
+INTENT_ACCOUNT_SET_ID = 20700
+
+
+def app_msg_envelope(app: str, text: bytes, timestamp_ms: int, index: int | None = None, total: int | None = None):
+    total = len(text) if total is None else total
+    index = len(text) if index is None else index
+    return {"from": "phone", "to": app, "body": {"tag": "message", "content": {
+        "app": app, "total": total, "msg": bytes(text), "index": index, "timestamp": timestamp_ms}}}
+
+
+def hexdump(b: bytes, indent: str = "    ") -> str:
+    lines = []
+    for i in range(0, len(b), 16):
+        seg = b[i:i + 16]
+        lines.append(f"{indent}{i:04x}  {seg.hex(' '):<47}  {''.join(chr(c) if 32 <= c < 127 else '.' for c in seg)}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Session (transport-agnostic)
+# --------------------------------------------------------------------------------------------------------------------
+class UrpcError(Exception):
+    pass
+
+
+class Session:
+    def __init__(self, write, chunk_size: int, verbose: bool = False, ntu: int = 999):
+        self._write = write          # async callable(bytes)
+        self.chunk_size = chunk_size
+        self.ntu = ntu
+        self.verbose = verbose
+        self.fid = FrameIdGen()
+        self.pkt_id = 0
+        self.parser = FrameParser()
+        self.waiters: dict[int, asyncio.Future] = {}
+        self.unsolicited: list[dict] = []
+        self.task_waiters: dict[int, asyncio.Future] = {}
+        self.app_msgs: list = []           # decoded watch->phone app messages
+        self._rx_msg = {"timestamp": None, "buf": b""}
+        self.task_id = 0
+        self.block_size = 512              # set after link-up: min(udbd.mtu, ntu*39)
+        self.version = "0.0.0"
+
+    def log(self, *a):
+        if self.verbose:
+            print(*a, file=sys.stderr)
+
+    # inbound ------------------------------------------------------------------------------------------------------
+    def on_bytes(self, data: bytes):
+        self.log(f"<< {len(data):3d} {bytes(data).hex(' ')}")
+        for payload in self.parser.feed(bytes(data)):
+            pkt = d2d_unpack(payload)
+            if pkt is None:
+                self.log(f"   non-D2D payload: {payload.hex(' ')}")
+                continue
+            if pkt["type"] in (RSP, ACK):
+                fut = self.waiters.get(pkt["pkt_id"])
+                if pkt["type"] == RSP and fut and not fut.done():
+                    fut.set_result(pkt["body"])
+                continue
+            # REQ / BCAST from the watch (watch->phone services). We serve only msg_send_ubjson / msg_send (app
+            # messages); everything else (socket/http proxy, exec_py_patch, ...) gets an empty RSP = "not found".
+            self.unsolicited.append(pkt)
+            raw = pkt["body"]
+            z = raw.find(0)
+            name = raw[:z].decode("utf-8", "replace") if z >= 0 else ""
+            inp = raw[z + 2:] if z >= 0 else b""
+            self.log(f"   watch REQ {name!r} need_ack={pkt['need_ack']} need_rsp={pkt['need_rsp']}")
+            out = b""
+            if name in ("msg_send_ubjson", "msg_send"):
+                out = self._serve_app_msg(name, inp)
+            loop = asyncio.get_event_loop()
+            if pkt["need_ack"]:
+                loop.create_task(self._send_payload(d2d_pack(PHONE_DID, pkt["src"], pkt["pkt_id"], ACK,
+                                                             False, False, b"")))
+            if pkt["need_rsp"]:
+                loop.create_task(self._send_payload(d2d_pack(PHONE_DID, pkt["src"], pkt["pkt_id"], RSP,
+                                                             False, False, out)))
+
+    def _serve_app_msg(self, name: str, inp: bytes) -> bytes:
+        try:
+            if name == "msg_send_ubjson":
+                env = ubjson_loadb(inp)
+            else:  # legacy: JSON text, msg is a str chunk
+                env = json.loads(inp.rstrip(b"\0").decode())
+            c = env["body"]["content"]
+            st = self._rx_msg
+            if st["timestamp"] != c["timestamp"]:
+                st.update(timestamp=c["timestamp"], buf=b"")
+            chunk_ = c["msg"]
+            st["buf"] += chunk_ if isinstance(chunk_, (bytes, bytearray)) else str(chunk_).encode()
+            if c["index"] < c["total"]:
+                # The shipped phone server (boot/service.py msg_send_ubjson) falls through to gen_result(204) for an
+                # intermediate chunk; mirror it byte for byte.
+                return bytes([APP_SEND_MSG_FAILED])
+            data, st["buf"] = st["buf"], b""
+            try:
+                msg = ubjson_loadb(data) if name == "msg_send_ubjson" else data.decode()
+            except Exception:
+                msg = data.decode("utf-8", "replace")
+            if isinstance(msg, (bytes, bytearray)):
+                msg = msg.decode("utf-8", "replace")
+            if isinstance(msg, str):
+                try:
+                    msg = json.loads(msg)
+                except Exception:
+                    pass
+            self.app_msgs.append({"tag": env["body"].get("tag"), "app": c.get("app"), "msg": msg})
+            self.log(f"   app msg from watch ({c.get('app')}): {msg!r}")
+            if isinstance(msg, dict) and isinstance(msg.get("taskId"), int):
+                fut = self.task_waiters.get(msg["taskId"])
+                if fut and not fut.done():
+                    fut.set_result(msg)
+            return bytes([APP_SEND_MSG_SUCCESS])
+        except Exception as e:  # never crash the reader on a malformed message
+            self.log(f"   bad app msg: {e}")
+            return bytes([0])
+
+    # outbound -----------------------------------------------------------------------------------------------------
+    async def _send_payload(self, payload: bytes):
+        frame = mcf_frame(payload, self.fid())
+        for part in chunk(frame, self.chunk_size):
+            self.log(f">> {len(part):3d} {part.hex(' ')}")
+            await self._write(part)
+
+    async def exec_svc(self, name: str, inp: bytes = b"", timeout: float = 5.0, retry: int = 1) -> bytes:
+        pid = self.pkt_id
+        self.pkt_id = (self.pkt_id + 1) & 0xFF
+        payload = d2d_pack(PHONE_DID, WATCH_DID, pid, REQ, False, True, urpc_req(name, inp))
+        loop = asyncio.get_event_loop()
+        try:
+            for attempt in range(retry + 1):
+                fut = loop.create_future()
+                self.waiters[pid] = fut
+                await self._send_payload(payload)   # retries resend the same packet (same pktId), as urpc.py does
+                try:
+                    body = await asyncio.wait_for(fut, timeout)
+                    break
+                except asyncio.TimeoutError:
+                    if attempt == retry:
+                        raise UrpcError(f"timeout waiting for {name}")
+        finally:
+            self.waiters.pop(pid, None)
+        if not body and name != "ffi":
+            raise UrpcError(f"service {name!r} not found on watch (empty reply)")
+        return body
+
+    async def ffi(self, func: str, *args: bytes, timeout: float = 3.0) -> list:
+        body = await self.exec_svc("ffi", ffi_input(func, *args), timeout=timeout)
+        if not body:
+            raise UrpcError(f"ffi function {func!r} not found (empty reply)")
+        return parse_args(body)
+
+    async def dev_info(self, key: str) -> str:
+        r = await self.ffi("_dev_info", arg_str(key, nul=True), arg(U8 | ARRAY | EDITABLE, range(32)))
+        n = r[0] if r else 0
+        buf = r[1] if len(r) > 1 else b""
+        return bytes(buf[:n]).decode("utf-8", "replace") if n else ""
+
+    async def link_up(self) -> dict:
+        r1 = await self.exec_svc("ffi", ffi_input("_link_up"), timeout=3, retry=2)
+        r2 = await self.exec_svc("_link_up2", json.dumps({"version": UDBD_SERVER_VER_NUM}).encode(),
+                                 timeout=3, retry=2)
+        info = {"_link_up": r1.hex(), "_link_up2": r2.decode("utf-8", "replace")}
+        for k in ("udbd.zlib.decompress", "udbd.mtu", "udbd.ver"):
+            try:
+                info[k] = await self.dev_info(k)
+            except UrpcError as e:
+                info[k] = f"<{e}>"
+        try:
+            self.block_size = min(int(info["udbd.mtu"]), self.ntu * 39)
+        except (ValueError, TypeError):
+            pass
+        if info.get("udbd.ver") and not info["udbd.ver"].startswith("<"):
+            self.version = info["udbd.ver"]
+        info["block_size"] = self.block_size
+        return info
+
+    def ver_gt(self, v: str) -> bool:
+        t = lambda s: tuple(int(x) for x in s.split(".")[:3] if x.isdigit())
+        try:
+            return t(self.version) > t(v)
+        except ValueError:
+            return True
+
+    async def app_message(self, app: str, intent: int, data: dict, want_reply: bool = True,
+                          timeout: float = 6.0):
+        """NoiseFit RttMsgUtil.sendMsgWithResult: send {"intent","data","taskId"} to a watch app, then wait for the
+        watch app's reply message (delivered via the watch->phone msg_send_ubjson service) with the same taskId."""
+        tid = -1
+        if want_reply:
+            self.task_id = self.task_id % 65535 + 1
+            tid = self.task_id
+        text = json.dumps({"intent": intent, "data": data, "taskId": tid}).encode()
+        loop = asyncio.get_event_loop()
+        fut = loop.create_future()
+        if want_reply:
+            self.task_waiters[tid] = fut
+        try:
+            ts = int(time.time() * 1000)
+            if self.ver_gt("2.4.2"):
+                step = max(16, self.block_size - 196)
+                for off in range(0, len(text), step):
+                    part = text[off:off + step]
+                    env = app_msg_envelope(app, part, ts, index=off + len(part), total=len(text))
+                    r = await self.exec_svc("msg_recv_ubjson", ubjson_dumpb(env), timeout=3)
+                    code = ubjson_loadb(r) if r[:1] in (b"U", b"i", b"I", b"l") else (r[1] if len(r) > 1 else r[0])
+                    if code != APP_SEND_MSG_SUCCESS:
+                        raise UrpcError(f"watch rejected app message (code {code})")
+            else:
+                env = app_msg_envelope(app, b"", ts)
+                env["body"]["content"]["msg"] = text.decode()
+                blob = (json.dumps(env) + "\0").encode()
+                r = await self.ffi("msg_recv", arg(U8 | ARRAY, blob), arg(U32, len(blob)))
+                if r[0] != APP_SEND_MSG_SUCCESS:
+                    raise UrpcError(f"watch rejected app message (code {r[0]})")
+            if not want_reply:
+                return None
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            raise UrpcError(f"no reply from watch app {app!r} for intent {intent} (taskId {tid})")
+        finally:
+            self.task_waiters.pop(tid, None)
+
+    async def ping(self) -> list:
+        return await self.ffi("_ping", arg(U8, 0xFF), timeout=2)
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Transports
+# --------------------------------------------------------------------------------------------------------------------
+# Candidate (service, rx=phone->watch write, tx=watch->phone notify) triples, most likely first.
+#  1. Live GATT dump of this unit (docs/gatt-dump.txt): service 0x0800, 0x0814 "Data rx Path" (write-no-rsp),
+#     0x0813 "Data tx Path" (notify).
+#  2. NoiseFit DFutureConnectHandler config: service 00001101, rx ff02, tx ff03.
+def u16(x: int) -> str:
+    return f"0000{x:04x}-0000-1000-8000-00805f9b34fb"
+
+
+SPP_NTU = 999   # BluetoothProfileSPP reports a hard-coded mtu of 999 -> daemon_connected {"mtu":999}
+
+CANDIDATES = [
+    (u16(0x0800), u16(0x0814), u16(0x0813)),
+    (u16(0x1101), u16(0xFF02), u16(0xFF03)),
+    (None, u16(0xFF02), u16(0xFF03)),   # ff02/ff03 under any service
+]
+
+
+def norm_uuid(s: str | None) -> str | None:
+    if s is None:
+        return None
+    s = s.lower().strip()
+    if s.startswith("0x"):
+        s = s[2:]
+    if len(s) <= 4:
+        return u16(int(s, 16))
+    if len(s) == 8:
+        return f"{s}-0000-1000-8000-00805f9b34fb"
+    return s
+
+
+def pick_chars(services, svc=None, rx=None, tx=None):
+    """Return (service_uuid, rx_char, tx_char, how). Explicit overrides win; else first matching candidate; else
+    heuristic: a vendor service with one notify char and one write char."""
+    allc = {}
+    for s in services:
+        for c in s.characteristics:
+            allc.setdefault(c.uuid.lower(), (s, c))
+    if rx or tx:
+        rxc = allc.get(norm_uuid(rx)) if rx else None
+        txc = allc.get(norm_uuid(tx)) if tx else None
+        if rxc and txc:
+            return rxc[0].uuid, rxc[1], txc[1], "override"
+        raise SystemExit(f"override chars not found: rx={rx} found={bool(rxc)} tx={tx} found={bool(txc)}")
+    for s_u, rx_u, tx_u in CANDIDATES:
+        if svc and s_u and norm_uuid(svc) != s_u:
+            continue
+        if rx_u in allc and tx_u in allc:
+            s_obj = allc[rx_u][0]
+            if s_u is None or s_obj.uuid.lower() == s_u:
+                return s_obj.uuid, allc[rx_u][1], allc[tx_u][1], f"candidate {s_u or '*'}"
+    std = ("00001800", "00001801", "0000180a", "0000180f")
+    for s in services:
+        if svc and s.uuid.lower() != norm_uuid(svc):
+            continue
+        if s.uuid.lower().startswith(std):
+            continue
+        n = [c for c in s.characteristics if "notify" in c.properties or "indicate" in c.properties]
+        w = [c for c in s.characteristics if "write-without-response" in c.properties or "write" in c.properties]
+        w = [c for c in w if not n or c.uuid != n[0].uuid] or w
+        if n and w:
+            return s.uuid, w[0], n[0], "heuristic"
+    raise SystemExit("no vendor service with a write+notify pair found; pass --service/--rx/--tx")
+
+
+async def ble_session(addr: str, a) -> tuple:
+    try:
+        from bleak import BleakClient
+    except ImportError:
+        raise SystemExit("pip install bleak")
+    client = BleakClient(addr, timeout=a.timeout)
+    await client.connect()
+    svc_uuid, rxc, txc, how = pick_chars(client.services, a.service, a.rx, a.tx)
+    mtu = getattr(client, "mtu_size", 23) or 23
+    ntu = a.ntu or (mtu - 3)                              # [I] see doc: what Java passes as ntu
+    size = a.chunk or max(20, ntu - 5)                    # char_dev.update_mtu(m): slice = m - 5
+    use_rsp = a.write_with_response or ("write-without-response" not in rxc.properties)
+    print(f"# {addr} service={svc_uuid} rx={rxc.uuid} tx={txc.uuid} ({how}) mtu={mtu} ntu={ntu} chunk={size} "
+          f"write={'with' if use_rsp else 'without'}-response", file=sys.stderr)
+
+    async def write(b: bytes):
+        await client.write_gatt_char(rxc, b, response=use_rsp)
+
+    sess = Session(write, size, a.verbose, ntu)
+    await client.start_notify(txc, lambda _c, d: sess.on_bytes(d))
+    return client, sess
+
+
+class RfcommLink:
+    """Classic SPP over stdlib socket (Linux/Windows: AF_BLUETOOTH + BTPROTO_RFCOMM)."""
+
+    def __init__(self, addr: str, channel: int):
+        import socket
+        self.s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+        self.s.connect((addr, channel))
+        self.s.setblocking(False)
+
+    async def disconnect(self):
+        self.s.close()
+
+
+async def rfcomm_session(addr: str, a):
+    link = RfcommLink(addr, a.rfcomm)
+    loop = asyncio.get_event_loop()
+
+    async def write(b: bytes):
+        await loop.sock_sendall(link.s, b)
+
+    ntu = a.ntu or SPP_NTU
+    size = a.chunk or (ntu - 5)                           # same 994-byte slicing NoiseFit uses on SPP
+    sess = Session(write, size, a.verbose, ntu)
+
+    async def reader():
+        while True:
+            d = await loop.sock_recv(link.s, 4096)
+            if not d:
+                break
+            sess.on_bytes(d)
+
+    loop.create_task(reader())
+    print(f"# {addr} RFCOMM channel {a.rfcomm}", file=sys.stderr)
+    return link, sess
+
+
+class SerialLink:
+    """Classic SPP via the OS virtual COM port (Windows: pair the watch, then 'More Bluetooth settings' > COM Ports
+    shows an Outgoing port for the watch's SPP service). Needs pyserial."""
+
+    def __init__(self, port: str):
+        try:
+            import serial
+        except ImportError:
+            raise SystemExit("pip install pyserial  (needed for --serial)")
+        self.ser = serial.Serial(port, 115200, timeout=0.05)
+
+    async def disconnect(self):
+        self.ser.close()
+
+
+async def serial_session(port: str, a):
+    link = SerialLink(port)
+    loop = asyncio.get_event_loop()
+    ntu = a.ntu or SPP_NTU
+    size = a.chunk or (ntu - 5)
+
+    async def write(b: bytes):
+        await loop.run_in_executor(None, link.ser.write, b)
+
+    sess = Session(write, size, a.verbose, ntu)
+
+    async def reader():
+        while link.ser.is_open:
+            try:
+                d = await loop.run_in_executor(None, link.ser.read, 999)
+            except Exception:
+                break
+            if d:
+                sess.on_bytes(d)
+
+    loop.create_task(reader())
+    print(f"# serial {port} (SPP) ntu={ntu} chunk={size}", file=sys.stderr)
+    return link, sess
+
+
+async def open_session(a):
+    if a.serial:
+        return await serial_session(a.serial, a)
+    if a.rfcomm is not None:
+        return await rfcomm_session(a.addr, a)
+    if a.ble:
+        return await ble_session(a.addr, a)
+    raise SystemExit("choose a transport: --serial COMx | --rfcomm CH (with ADDR) | --ble (with ADDR)")
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------------------------------------------------
+# Read-only probes used by `caps`: (svc, input). Services that take no input and only report state.
+PROBES = [
+    ("device_info", b""),
+    ("svc_ota_get_version", b""),
+    ("svc_dial_info", b""),
+    ("svc_dial_get_current", b""),
+    ("svc_user_app_installed_info", b""),
+    ("lsdir_svc", b"/\0"),
+    ("svc_env_get", b"{}"),
+]
+
+
+def pretty(b: bytes) -> str:
+    try:
+        return json.dumps(json.loads(b.decode("utf-8")), indent=2, ensure_ascii=False)
+    except Exception:
+        try:
+            return repr(b.decode("utf-8"))
+        except Exception:
+            return b.hex(" ")
+
+
+async def run(a):
+    if a.cmd == "scan":
+        from bleak import BleakScanner
+        for d, adv in (await BleakScanner.discover(timeout=a.timeout, return_adv=True)).values():
+            print(f"{d.address}  rssi={adv.rssi:4d}  {d.name or ''}  {adv.service_uuids}")
+        return
+    if a.cmd == "gatt":
+        from bleak import BleakClient
+        async with BleakClient(a.addr, timeout=a.timeout) as c:
+            for s in c.services:
+                print(f"SERVICE {s.uuid}  {s.description}")
+                for ch in s.characteristics:
+                    print(f"  CHAR {ch.uuid} h={ch.handle:3d} {','.join(ch.properties)}")
+            try:
+                su, rxc, txc, how = pick_chars(c.services, a.service, a.rx, a.tx)
+                print(f"\nauto-detect: service={su} rx={rxc.uuid} tx={txc.uuid} ({how}); mtu={c.mtu_size}")
+            except SystemExit as e:
+                print(f"\nauto-detect failed: {e}")
+        return
+
+    gated = {"call", "timesync", "account"}
+    if a.cmd in gated and not a.i_understand:
+        raise SystemExit(f"'{a.cmd}' writes to the watch; re-run with --i-understand")
+
+    link, sess = await open_session(a)
+    try:
+        info = await sess.link_up()
+        print("# link-up:", json.dumps(info), file=sys.stderr)
+        if a.cmd == "linkup":
+            print(json.dumps(info, indent=2))
+        elif a.cmd == "info":
+            print(pretty(await sess.exec_svc("device_info", timeout=3)))
+        elif a.cmd == "version":
+            print(pretty(await sess.exec_svc("svc_ota_get_version", timeout=3)))
+        elif a.cmd == "dials":
+            print("all:", pretty(await sess.exec_svc("svc_dial_info", timeout=10)))
+            print("current:", pretty(await sess.exec_svc("svc_dial_get_current", timeout=10)))
+        elif a.cmd == "apps":
+            print(pretty(await sess.exec_svc("svc_user_app_installed_info", timeout=5)))
+        elif a.cmd == "env":
+            keys = [k for k in a.rest[1:] if k] or ["device_product", "device_brand", "device_color", "device_sn", "device_addr"]
+            print(pretty(await sess.exec_svc("svc_env_get", json.dumps({"keys": keys}).encode(), timeout=3)))
+            print("systemStorage:", pretty(await sess.exec_svc(
+                "svc_systemstorage_get", json.dumps({"keys": ["systemVersion"]}).encode(), timeout=3)))
+        elif a.cmd == "steps":
+            body = {"keys": ["target.steps", "target.calorie", "target.distance"], "pool": "health"}
+            print(pretty(await sess.exec_svc("svc_dcm_get", json.dumps(body).encode(), timeout=3)))
+        elif a.cmd == "battery":
+            r = await sess.app_message(APP_LAUNCHER, INTENT_SETTING_BATTERY, {})
+            print(json.dumps(r, indent=2, ensure_ascii=False))
+        elif a.cmd == "listen":
+            print(f"# listening {a.seconds}s for watch-initiated messages", file=sys.stderr)
+            await asyncio.sleep(a.seconds)
+            for m in sess.app_msgs:
+                print(json.dumps(m, ensure_ascii=False, default=lambda b: b.hex()))
+        elif a.cmd == "account":
+            r = await sess.app_message(APP_SETTINGS, INTENT_ACCOUNT_SET_ID, {"accountUuid": a.rest[1]})
+            print(json.dumps(r, indent=2, ensure_ascii=False))
+        elif a.cmd == "ls":
+            print(pretty(await sess.exec_svc("lsdir_svc", (a.path + "\0").encode(), timeout=5)))
+        elif a.cmd == "caps":
+            for name, inp in PROBES:
+                try:
+                    r = await sess.exec_svc(name, inp, timeout=3, retry=0)
+                    print(f"[present] {name}: {len(r)} bytes  {pretty(r)[:200]}")
+                except UrpcError as e:
+                    print(f"[absent?] {name}: {e}")
+            for k in ("udbd.ver", "udbd.mtu", "udbd.zlib.decompress"):
+                print(f"[dev_info] {k} = {info.get(k)!r}")
+            print("note: uRPC has no service-enumeration call in the shipped SDK; this is a probe list.")
+        elif a.cmd == "call":
+            data = a.data or ""
+            inp = bytes.fromhex(data[4:]) if data.startswith("hex:") else data.encode()
+            print(pretty(await sess.exec_svc(a.name, inp, timeout=a.timeout)))
+        elif a.cmd == "timesync":
+            tz = -time.altzone if time.daylight and time.localtime().tm_isdst else -time.timezone
+            body = {"timestamp": int(time.time()), "timezone": tz // 3600, "minute_offset": (tz % 3600) // 60}
+            print(pretty(await sess.exec_svc("time_sync_svc", json.dumps(body).encode(), timeout=3)))
+        if sess.unsolicited:
+            print(f"# {len(sess.unsolicited)} watch-initiated requests seen (answered 'not found')",
+                  file=sys.stderr)
+    finally:
+        await link.disconnect()
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# Offline self-test
+# --------------------------------------------------------------------------------------------------------------------
+UBJ_ENV_HEX = ("7b550466726f6d53550570686f6e655502746f5355086c61756e636865725504626f64797b55037461675355076d65737361"
+               "67655507636f6e74656e747b55036170705355086c61756e636865725505746f74616c550755036d73675b24552355077b22"
+               "61223a317d5505696e6465785507550974696d657374616d704c0000018bcfe568007d7d7d")
+
+
+async def _loopback() -> dict:
+    """Fake watch: parses our frames, answers like the watch daemon would (per the phone-side Python's
+    expectations), and for an app message to 'launcher' calls back the phone's msg_send_ubjson service."""
+    loop = asyncio.get_event_loop()
+    wparser, wfid, wpkt = FrameParser(), FrameIdGen(), [100]
+    sess: Session
+
+    def watch_send(payload: bytes):
+        fr = mcf_frame(payload, wfid())
+        for i in range(0, len(fr), 37):                  # deliver in odd-sized slices
+            loop.call_soon(sess.on_bytes, fr[i:i + 37])
+
+    def rsp(pkt, body):
+        watch_send(d2d_pack(WATCH_DID, PHONE_DID, pkt["pkt_id"], RSP, False, False, body))
+
+    async def write(b: bytes):
+        for payload in wparser.feed(b):
+            pkt = d2d_unpack(payload)
+            if pkt["type"] == RSP:
+                continue
+            body = pkt["body"]
+            z = body.find(0)
+            name, inp = body[:z].decode(), body[z + 2:]
+            if name == "ffi":
+                a = parse_args(inp)
+                fn = a[0].decode()
+                if fn == "_link_up":
+                    rsp(pkt, arg(U32, 0))
+                elif fn == "_dev_info":
+                    val = {"udbd.mtu\0": b"4096", "udbd.ver\0": b"2.4.5", "udbd.zlib.decompress\0": b"1"}[a[1].decode()]
+                    rsp(pkt, arg(U32, len(val)) + arg(U8 | ARRAY, val))
+            elif name == "_link_up2":
+                rsp(pkt, b"ok")
+            elif name == "device_info":
+                rsp(pkt, b'{"model":"fake"}')
+            elif name == "msg_recv_ubjson":
+                env = ubjson_loadb(inp)
+                msg = json.loads(env["body"]["content"]["msg"])
+                rsp(pkt, ubjson_dumpb(APP_SEND_MSG_SUCCESS))
+                reply = {"intent": msg["intent"], "data": {"battery": 87, "chargeState": 1}, "taskId": msg["taskId"]}
+                m = ubjson_dumpb(json.dumps(reply))
+                back = {"from": "launcher", "to": "phone", "body": {"tag": "message", "content": {
+                    "app": "local.control", "total": len(m), "msg": m, "index": len(m), "timestamp": 1}}}
+                wpkt[0] += 1
+                watch_send(d2d_pack(WATCH_DID, PHONE_DID, wpkt[0], REQ, False, True,
+                                    urpc_req("msg_send_ubjson", ubjson_dumpb(back))))
+            else:
+                rsp(pkt, b"")
+
+    sess = Session(write, SPP_NTU - 5, False, SPP_NTU)
+    info = await sess.link_up()
+    di = json.loads(await sess.exec_svc("device_info", timeout=1))
+    bat = await sess.app_message(APP_LAUNCHER, INTENT_SETTING_BATTERY, {}, timeout=2)
+    return {"ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat}
+
+
+def selftest() -> int:
+    ok = True
+
+    def check(name, got, want):
+        nonlocal ok
+        good = got == want
+        ok &= good
+        print(f"[{'PASS' if good else 'FAIL'}] {name}: got {got!r} want {want!r}")
+
+    check("crc16(00..05)", hex(crc16_modbus(bytes(range(6)))), "0xa00e")
+    check("crc16('123456789')", hex(crc16_modbus(b"123456789")), "0x4b37")
+    check("crc16(b'')", hex(crc16_modbus(b"")), "0xffff")
+    # vector produced by running the shipped mcf/link/char_dev.py (frameId 0, D2D REQ 0->1 pkt 0, body 'hello')
+    fr = mcf_frame(d2d_pack(0, 1, 0, REQ, False, False, b"hello"), 0)
+    check("frame(hello)", fr.hex(" "), "fc 00 12 00 00 01 00 01 00 00 68 65 6c 6c 6f ee d0 cf")
+    # link-up payloads produced by running the shipped urpc.py
+    lu = urpc_req("ffi", ffi_input("_link_up"))
+    check("ffi _link_up body", lu.hex(" "), (b"ffi\x00\x01\x81\x08\x00_link_up").hex(" "))
+    lu2 = urpc_req("_link_up2", json.dumps({"version": 66560}).encode())
+    check("_link_up2 body", lu2, b'_link_up2\x00\x01{"version": 66560}')
+    # parser: split across notifications, two frames glued, junk + bad CRC dropped
+    p = FrameParser()
+    f2 = mcf_frame(b"\x01\x01\x00\x07\x40abc", 2)
+    bad = bytearray(f2)
+    bad[-2] ^= 1
+    got = []
+    stream = b"\x00junk" + bytes(bad) + fr + f2
+    for i in range(0, len(stream), 7):
+        got += p.feed(stream[i:i + 7])
+    check("parser payloads", [g.hex() for g in got], [fr[5:-3].hex(), f2[5:-3].hex()])
+    check("parser bad_crc>0", p.bad_crc > 0, True)
+    pk = d2d_unpack(got[1])
+    check("d2d unpack RSP", (pk["src"], pk["dst"], pk["pkt_id"], pk["type"], pk["body"]), (1, 0, 7, RSP, b"abc"))
+    check("parse_args ret+buf", parse_args(arg(U32, 3) + arg(U8 | ARRAY, b"2.6")), [3, b"2.6"])
+    check("chunk(ntu=23->18)", [len(c) for c in chunk(bytes(40), 18)], [18, 18, 4])
+
+    print("\nLink-up sequence (phone -> watch), each as a full MCF frame, frameId from 1, pktId from 0:")
+    fid = FrameIdGen()
+    for pid, (name, inp) in enumerate(linkup_requests()):
+        frame = mcf_frame(d2d_pack(PHONE_DID, WATCH_DID, pid, REQ, False, True, urpc_req(name, inp)), fid())
+        label = name if name != "ffi" else "ffi " + inp[3:3 + inp[1]].decode()
+        print(f"  [{pid}] {label}  ({len(frame)} bytes)")
+        print(hexdump(frame))
+    # UBJSON vectors (produced with the py-ubjson vendored in NoiseFit assets/python/ubjson)
+    env = app_msg_envelope("launcher", b'{"a":1}', 1700000000000)
+    check("ubjson envelope", ubjson_dumpb(env).hex(), UBJ_ENV_HEX)
+    check("ubjson roundtrip", ubjson_loadb(ubjson_dumpb(env)), env)
+    check("ubjson 205", ubjson_dumpb(205), b"U\xcd")
+
+    # End-to-end loopback against a fake watch (link-up, device_info, battery via launcher app message)
+    got_e2e = asyncio.run(_loopback())
+    check("loopback link-up ver", got_e2e["ver"], "2.4.5")
+    check("loopback block_size", got_e2e["block"], 4096)
+    check("loopback device_info", got_e2e["info"], {"model": "fake"})
+    check("loopback battery", got_e2e["battery"], {"intent": 20300, "data": {"battery": 87, "chargeState": 1},
+                                                   "taskId": 1})
+
+    print("\nselftest", "OK" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["selftest", "scan", "gatt", "linkup", "info", "version", "dials", "apps", "ls",
+                                    "caps", "call", "timesync", "env", "battery", "listen", "steps",
+                                    "account"])
+    ap.add_argument("addr", nargs="?", help="BT MAC (with --rfcomm or --ble); omit with --serial")
+    ap.add_argument("rest", nargs="*", help="ls: PATH; call: NAME [JSON|hex:..]")
+    ap.add_argument("--service", help="vendor service UUID (16-bit like 0800 or full)")
+    ap.add_argument("--rx", help="phone->watch write characteristic")
+    ap.add_argument("--tx", help="watch->phone notify characteristic")
+    ap.add_argument("--ntu", type=int, help="override ntu (default ATT MTU-3)")
+    ap.add_argument("--chunk", type=int, help="override raw write slice size (default ntu-5)")
+    ap.add_argument("--write-with-response", action="store_true")
+    ap.add_argument("--serial", metavar="PORT", help="Classic SPP via OS COM port (Windows default path), e.g. COM5")
+    ap.add_argument("--rfcomm", type=int, metavar="CH", help="Classic SPP via stdlib RFCOMM socket, channel CH "
+                                                             "(Linux: sdptool browse ADDR | grep -A3 'Serial Port')")
+    ap.add_argument("--ble", action="store_true", help="BLE GATT transport (not what NoiseFit uses for this watch)")
+    ap.add_argument("--seconds", type=float, default=30.0, help="listen duration")
+    ap.add_argument("--timeout", type=float, default=10.0)
+    ap.add_argument("--i-understand", action="store_true", help="allow commands that change watch state")
+    ap.add_argument("-v", "--verbose", action="store_true", help="hexdump every chunk")
+    a = ap.parse_args(argv)
+    if a.cmd == "selftest":
+        return selftest()
+    if a.serial and a.addr:          # with --serial there is no address: shift positionals
+        a.rest = [a.addr] + a.rest
+        a.addr = None
+    if not a.addr and not a.serial and a.cmd != "scan":
+        ap.error("address required (or --serial PORT)")
+    a.rest = [None] + a.rest         # rest[0] reserved; args start at rest[1]
+    a.path = a.rest[1] if len(a.rest) > 1 else "/"
+    a.name = a.rest[1] if len(a.rest) > 1 else None
+    a.data = a.rest[2] if len(a.rest) > 2 else None
+    if a.cmd == "account" and not a.name:
+        ap.error("account UUID required")
+    if a.cmd == "call" and not a.name:
+        ap.error("call NAME required")
+    asyncio.run(run(a))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
