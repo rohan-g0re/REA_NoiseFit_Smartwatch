@@ -34,6 +34,7 @@ Commands (read-only unless --i-understand):
     info                           device_info (JSON)
     env [KEY...]                   svc_env_get device_* keys + svc_systemstorage_get systemVersion
     version                        svc_ota_get_version
+    steps                          svc_dcm_get pool "health" target.steps/calorie/distance (today's totals [I])
     battery                        app message intent 20300 to watch app "launcher" -> {battery, chargeState}
     dials / apps                   svc_dial_info + svc_dial_get_current / svc_user_app_installed_info
     ls PATH                        lsdir_svc
@@ -836,6 +837,9 @@ async def run(a):
             print(pretty(await sess.exec_svc("svc_env_get", json.dumps({"keys": keys}).encode(), timeout=3)))
             print("systemStorage:", pretty(await sess.exec_svc(
                 "svc_systemstorage_get", json.dumps({"keys": ["systemVersion"]}).encode(), timeout=3)))
+        elif a.cmd == "steps":
+            body = {"keys": ["target.steps", "target.calorie", "target.distance"], "pool": "health"}
+            print(pretty(await sess.exec_svc("svc_dcm_get", json.dumps(body).encode(), timeout=3)))
         elif a.cmd == "battery":
             r = await sess.app_message(APP_LAUNCHER, INTENT_SETTING_BATTERY, {})
             print(json.dumps(r, indent=2, ensure_ascii=False))
@@ -1002,7 +1006,7 @@ def selftest() -> int:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["selftest", "scan", "gatt", "linkup", "info", "version", "dials", "apps", "ls",
-                                    "caps", "call", "timesync", "env", "battery", "listen",
+                                    "caps", "call", "timesync", "env", "battery", "listen", "steps",
                                     "account"])
     ap.add_argument("addr", nargs="?", help="BT MAC (with --rfcomm or --ble); omit with --serial")
     ap.add_argument("rest", nargs="*", help="ls: PATH; call: NAME [JSON|hex:..]")
