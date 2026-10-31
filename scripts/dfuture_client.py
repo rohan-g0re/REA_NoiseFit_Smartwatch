@@ -55,6 +55,13 @@ Commands (read-only unless --i-understand):
                                    size via lseek(END)                                     -- requires --i-understand
     rm REMOTE                      ffi remove(path)                                        -- requires --i-understand
                                    (push/rm refuse anything under /system: client-side safety rail)
+    install ARCHIVE [--launch]     push ARCHIVE to /download/<basename>, ffi user_app_install(path\0, U32 launch),
+                                   print the return code + meaning, remove the staged archive (as NoiseFit does), then
+                                   svc_user_app_installed_info     --keep-staged  leave the archive on the watch
+                                                                                           -- requires --i-understand
+    uninstall APPID                ffi user_app_uninstall(id\0) (refuses com.realthread.* / launcher)
+                                                                                           -- requires --i-understand
+    launch URI                     ffi app_launch(uri\0), 1 = success                      -- requires --i-understand
 
 stdlib only; pyserial for --serial, bleak for --ble. Windows-friendly (no uvloop, no signals).
 """
@@ -393,6 +400,7 @@ APP_STAGING_DIR = "/download"
 # safety rail so a typo can never overwrite or delete a built-in app. Homebrew apps live in /user/apps, staged in
 # /download.
 PROTECTED_PREFIXES = ("/system",)
+PROTECTED_APP_PREFIXES = ("com.realthread.", "launcher")     # same rail for `uninstall` (built-in app ids)
 
 # user_app_install / user_app_uninstall return codes (wearable/user_app.py:38-55, the watch-reported meanings verbatim)
 APP_INSTALL_CODES = {
@@ -577,8 +585,8 @@ class Session:
             raise UrpcError(f"service {name!r} not found on watch (empty reply)")
         return body
 
-    async def ffi(self, func: str, *args: bytes, timeout: float = 3.0) -> list:
-        body = await self.exec_svc("ffi", ffi_input(func, *args), timeout=timeout)
+    async def ffi(self, func: str, *args: bytes, timeout: float = 3.0, retry: int = 1) -> list:
+        body = await self.exec_svc("ffi", ffi_input(func, *args), timeout=timeout, retry=retry)
         if not body:
             raise UrpcError(f"ffi function {func!r} not found (empty reply)")
         return parse_args(body)
@@ -800,6 +808,61 @@ class Session:
             raise UrpcError(f"{remote!r} missing after rename")
         res["remote_size"] = await self.file_size(remote, timeout=timeout)
         res["verified"] = res["remote_size"] == len(data)
+        return res
+
+    # user apps -- wearable/user_app.py (the path NoiseFit itself uses) and urpc/services/app.py (developer tool)
+    async def installed_apps(self, timeout: float = 3.0):
+        """svc_user_app_installed_info, empty body, 3 s -> JSON (user_app.py:141-149). Key schema is watch-defined
+        and not in the APK [?]; printed verbatim."""
+        raw = await self.exec_svc("svc_user_app_installed_info", b"", timeout=timeout)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            return raw.decode("utf-8", "replace")
+
+    async def app_install(self, remote: str, launch: bool = False, timeout: float = 60.0) -> int:
+        """ffi user_app_install(U8[] path\\0, U32 launch) -> code (APP_INSTALL_CODES; 0 = success).
+        Width of `launch`: wearable/user_app.py:65 (NoiseFit's production path) sends U32; the developer AppSvc
+        (urpc/services/app.py:29) sends U8 1. Both are a C int param on the watch; the client follows NoiseFit (U32)
+        [?: which width the native ffi stub actually declares is not visible; U32 is the one NoiseFit ships].
+        Timeout: 30 s in wearable, 60 s in AppSvc; 60 s here. retry=0 so a slow extract is never re-triggered by a
+        resend of the same packet."""
+        r = await self.ffi("user_app_install", arg_str(remote, nul=True), arg(U32, int(bool(launch))),
+                           timeout=timeout, retry=0)
+        return r[0] if r else 103
+
+    async def app_uninstall(self, app_id: str, timeout: float = 10.0) -> int:
+        """ffi user_app_uninstall(U8[] id\\0) -> same code table (user_app.py:127-138)."""
+        r = await self.ffi("user_app_uninstall", arg_str(app_id, nul=True), timeout=timeout, retry=0)
+        return r[0] if r else 103
+
+    async def app_launch(self, uri: str, timeout: float = 10.0) -> int:
+        """ffi app_launch(U8[] uri\\0) -> **1 = success**, 0 = failed (user_app.py:152-163; the phone code carries a
+        TODO to flip this to 0 = success later). The uri format for a homebrew app comes from its app.json [?]."""
+        r = await self.ffi("app_launch", arg_str(uri, nul=True), timeout=timeout)
+        return r[0] if r else 0
+
+    async def install_app(self, data: bytes, name: str, launch: bool = False, keep_staged: bool = False,
+                          progress=None) -> dict:
+        """service_user_app_install (user_app.py:96-124 + __app_install__ 58-93): push the archive to
+        /download/<name>, user_app_install(path, launch), then remove the staged archive (the phone removes it on
+        success *and* on failure), then read back svc_user_app_installed_info.
+        The archive container is parsed by watch firmware; ZIP is the best evidence (docs/app-package.md) [I]."""
+        remote = f"{APP_STAGING_DIR}/{name}"
+        res = {"staged": remote, "push": await self.write_file(remote, data, progress=progress)}
+        if not res["push"]["verified"]:
+            raise UrpcError(f"staged size mismatch: {res['push']['remote_size']} != {len(data)}")
+        code = await self.app_install(remote, launch)
+        res.update(code=code, meaning=install_code_text(code), ok=code == 0)
+        if not keep_staged:
+            try:
+                res["staged_removed"] = (await self.remove(remote)) == 0 if await self.access(remote) else "gone"
+            except UrpcError as e:
+                res["staged_removed"] = f"<{e}>"
+        try:
+            res["installed"] = await self.installed_apps()
+        except UrpcError as e:
+            res["installed"] = f"<{e}>"
         return res
 
     async def device_info_json(self, timeout: float = 3.0) -> dict:
@@ -1139,6 +1202,28 @@ async def run(a):
             print(f"# remove({a.remote_path!r}) -> {rc} ({why})")
             if rc != 0:
                 raise SystemExit(2)
+        elif a.cmd == "install":
+            import os
+            with open(a.archive, "rb") as f:
+                data = f.read()
+            res = await sess.install_app(data, os.path.basename(a.archive), launch=a.launch,
+                                         keep_staged=a.keep_staged, progress=_progress)
+            print(file=sys.stderr)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            print(f"# user_app_install -> {res['code']} ({res['meaning']})")
+            if not res["ok"]:
+                raise SystemExit(2)
+        elif a.cmd == "uninstall":
+            code = await sess.app_uninstall(a.name)
+            print(f"# user_app_uninstall({a.name!r}) -> {code} ({install_code_text(code)})")
+            print(json.dumps(await sess.installed_apps(), indent=2, ensure_ascii=False))
+            if code != 0:
+                raise SystemExit(2)
+        elif a.cmd == "launch":
+            rc = await sess.app_launch(a.name)
+            print(f"# app_launch({a.name!r}) -> {rc} ({'success' if rc == 1 else 'failed'}; 1 = success)")
+            if rc != 1:
+                raise SystemExit(2)
         elif a.cmd == "activate":
             if a.local:
                 if not a.field:
@@ -1306,12 +1391,40 @@ async def _loopback() -> dict:
                         rsp(pkt, arg(U32, 0))
                     else:
                         rsp(pkt, arg(U32, NEG1))
+                elif fn == "user_app_install":
+                    # fake container: b"PK\x03\x04" + app id. Real container is firmware-defined (ZIP likely [I]).
+                    blob = wfs.get(p1)
+                    if blob is None:
+                        code = 1                          # package not found
+                    elif bytes(blob[:4]) != b"PK\x03\x04":
+                        code = 2                          # package not valid
+                    else:
+                        app_id = bytes(blob[4:]).decode()
+                        if app_id not in wlog["installed"]:
+                            wlog["installed"].append(app_id)
+                        if a[2]:
+                            wlog["launched"].append(app_id)
+                        code = 0
+                    rsp(pkt, arg(U32, code))
+                elif fn == "user_app_uninstall":
+                    if p1 in wlog["installed"]:
+                        wlog["installed"].remove(p1)
+                        rsp(pkt, arg(U32, 0))
+                    else:
+                        rsp(pkt, arg(U32, 1))
+                elif fn == "app_launch":
+                    ok_ = p1 in wlog["installed"]
+                    if ok_:
+                        wlog["launched"].append(p1)
+                    rsp(pkt, arg(U32, 1 if ok_ else 0))   # 1 = success
                 else:
                     rsp(pkt, b"")
             elif name == "_link_up2":
                 rsp(pkt, b"ok")
             elif name == "device_info":
                 rsp(pkt, json.dumps({"model": "fake", "activation_time": wstate["activation_time"]}).encode())
+            elif name == "svc_user_app_installed_info":
+                rsp(pkt, json.dumps([{"id": i} for i in wlog["installed"]]).encode())   # real keys [?]
             elif name == "svc_systemstorage_set":
                 wstate.update(json.loads(inp.rstrip(b"\0").decode()).get("values", {}))
                 rsp(pkt, b"ok")
@@ -1351,7 +1464,20 @@ async def _loopback() -> dict:
     st_dir = await sess.stat("/download", timeout=2)
     rm_rc = await sess.remove("/user/x/y.txt", timeout=2)
     st_gone = await sess.stat("/user/x/y.txt", timeout=2)
-    return {"ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat,
+    # apps: install (push to /download + ffi + staged removal + list), bad package, launch, uninstall
+    inst = await sess.install_app(b"PK\x03\x04com.claude.hello", "hello.zip", launch=True)
+    bad = await sess.install_app(b"not-a-zip", "bad.bin")
+    launch_ok = await sess.app_launch("com.claude.hello", timeout=2)
+    launch_bad = await sess.app_launch("com.nope", timeout=2)
+    un_ok = await sess.app_uninstall("com.claude.hello", timeout=2)
+    un_again = await sess.app_uninstall("com.claude.hello", timeout=2)
+    return {"inst": inst, "bad": bad, "launch_ok": launch_ok, "launch_bad": launch_bad, "un_ok": un_ok,
+            "un_again": un_again, "download_left": sorted(p for p in wfs if p.startswith("/download/") and
+                                                          not p.startswith("/download/sub/")),
+            "launched": list(wlog["launched"]), "installed_after": list(wlog["installed"]),
+            "fds_after_apps": dict(wfds),
+            "ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat,
+            "act": act, "pulled": pulled, "psize": psize,"ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat,
             "act": act, "pulled": pulled, "psize": psize,
             "pushed": pushed, "pushed_bytes": bytes(wfs["/download/sub/old.bin"]), "blob": blob,
             "pushed2": pushed2, "cache_left": sorted(p for p in wfs if p.endswith(".cache")),
@@ -1439,6 +1565,21 @@ def selftest() -> int:
           "81 06 00 " + b"rename".hex(" ") + " 81 09 00 " + b"/a.cache\0".hex(" ") + " 81 03 00 2f 61 00")
     check("exception_cleanup ffi body", ffi_input("exception_cleanup", arg(U32, 3), arg(U32, 1)).hex(" "),
           "81 11 00 " + b"exception_cleanup".hex(" ") + " 04 03 00 00 00 04 01 00 00 00")
+    # user-app ffi framing (wearable/user_app.py)
+    uai = ffi_input("user_app_install", arg_str("/download/hello.zip", nul=True), arg(U32, 1))
+    check("user_app_install ffi body", uai.hex(" "),
+          "81 10 00 " + b"user_app_install".hex(" ") + " 81 14 00 " + b"/download/hello.zip\0".hex(" ") +
+          " 04 01 00 00 00")
+    # full MCF frame: path /download/hello.zip, launch 1; frameId 10, pktId 8, REQ need_rsp
+    check("user_app_install frame", mcf_frame(d2d_pack(PHONE_DID, WATCH_DID, 8, REQ, False, True,
+                                                       urpc_req("ffi", uai)), 10).hex(" "),
+          "fc 00 41 0a 00 01 00 01 08 10 66 66 69 00 01 81 10 00 75 73 65 72 5f 61 70 70 5f 69 6e 73 74 61 6c 6c "
+          "81 14 00 2f 64 6f 77 6e 6c 6f 61 64 2f 68 65 6c 6c 6f 2e 7a 69 70 00 04 01 00 00 00 ac 1c cf")
+    check("user_app_uninstall ffi body", ffi_input("user_app_uninstall", arg_str("com.claude.hello", nul=True)).hex(" "),
+          "81 12 00 " + b"user_app_uninstall".hex(" ") + " 81 11 00 " + b"com.claude.hello\0".hex(" "))
+    check("app_launch ffi body", ffi_input("app_launch", arg_str("com.claude.hello", nul=True)).hex(" "),
+          "81 0a 00 " + b"app_launch".hex(" ") + " 81 11 00 " + b"com.claude.hello\0".hex(" "))
+    check("install code text 7", install_code_text(7), "package extract json failed")
     check("s32(0xffffffff)", s32(0xFFFFFFFF), -1)
     check("protected /system/apps/x", (is_protected("/system/apps/x"), is_protected("/"),
                                        is_protected("/systemx/a"), is_protected("/download/a.zip")),
@@ -1469,6 +1610,19 @@ def selftest() -> int:
     check("loopback stat file", got_e2e["st_file"], {"path": "/download/sub/old.bin", "kind": "file", "size": 9000})
     check("loopback stat dir", got_e2e["st_dir"], {"path": "/download", "kind": "dir"})
     check("loopback rm", (got_e2e["rm_rc"], got_e2e["st_gone"]["kind"]), (0, "missing"))
+    inst = got_e2e["inst"]
+    check("loopback install code", (inst["code"], inst["meaning"], inst["ok"]), (0, "success", True))
+    check("loopback install staged+verified", (inst["staged"], inst["push"]["verified"]),
+          ("/download/hello.zip", True))
+    check("loopback install list", inst["installed"], [{"id": "com.claude.hello"}])
+    check("loopback install bad package", (got_e2e["bad"]["code"], got_e2e["bad"]["meaning"]),
+          (2, "package not valid"))
+    check("loopback staged archives removed", got_e2e["download_left"], [])
+    check("loopback launch (1=ok, 0=fail)", (got_e2e["launch_ok"], got_e2e["launch_bad"]), (1, 0))
+    check("loopback launched (install --launch, then launch)", got_e2e["launched"],
+          ["com.claude.hello", "com.claude.hello"])
+    check("loopback uninstall (0, then 1 not found)", (got_e2e["un_ok"], got_e2e["un_again"]), (0, 1))
+    check("loopback apps: no fd leak", (got_e2e["installed_after"], got_e2e["fds_after_apps"]), ([], {}))
 
     print("\nselftest", "OK" if ok else "FAILED")
     return 0 if ok else 1
@@ -1487,6 +1641,8 @@ def _check_remote(ap, remote, what: str):
 def validate_write_args(ap, a):
     """Check every write-side command's arguments before any transport is opened."""
     import os
+    if a.cmd != "install" and (a.launch or a.keep_staged):
+        ap.error("--launch / --keep-staged only apply to install")
     if a.cmd == "stat":
         if len(a.rest) < 2 or not a.rest[1].startswith("/"):
             ap.error("stat REMOTE required (absolute watch path)")
@@ -1502,13 +1658,33 @@ def validate_write_args(ap, a):
             ap.error("rm REMOTE required")
         a.remote_path = a.rest[1]
         _check_remote(ap, a.remote_path, "rm REMOTE")
+    elif a.cmd == "install":
+        if len(a.rest) < 2:
+            ap.error("install ARCHIVE [--launch] required (e.g. install build/com.claude.hello.zip --launch)")
+        a.archive = a.rest[1]
+        if not os.path.isfile(a.archive):
+            ap.error(f"install: archive {a.archive!r} not found")
+        base = os.path.basename(a.archive)
+        if not base or any(not (c.isalnum() or c in "._-") for c in base):
+            ap.error(f"install: archive name {base!r} must be [A-Za-z0-9._-] only (it becomes /download/<name>)")
+        with open(a.archive, "rb") as f:
+            head = f.read(4)
+        if head[:2] != b"PK":
+            print(f"# warning: {base} does not start with 'PK' (not a ZIP). The install container is firmware-defined "
+                  f"and ZIP is only the best evidence [I]; continuing.", file=sys.stderr)
+    elif a.cmd in ("uninstall", "launch"):
+        if not a.name or "\0" in a.name:
+            ap.error(f"{a.cmd} {'APPID' if a.cmd == 'uninstall' else 'URI'} required")
+        if a.cmd == "uninstall" and a.name.startswith(PROTECTED_APP_PREFIXES):
+            ap.error(f"uninstall: {a.name!r} is a built-in app ({PROTECTED_APP_PREFIXES}); the client refuses it")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["selftest", "scan", "gatt", "linkup", "info", "version", "dials", "apps", "ls",
                                     "caps", "call", "timesync", "env", "battery", "listen", "steps",
-                                    "account", "pull", "activate", "stat", "push", "rm"])
+                                    "account", "pull", "activate", "stat", "push", "rm", "install", "uninstall",
+                                    "launch"])
     ap.add_argument("addr", nargs="?", help="BT MAC (with --rfcomm or --ble); omit with --serial")
     ap.add_argument("rest", nargs="*", help="ls: PATH; call: NAME [JSON|hex:..]")
     ap.add_argument("--service", help="vendor service UUID (16-bit like 0800 or full)")
@@ -1532,6 +1708,9 @@ def main(argv=None):
     ap.add_argument("--pool", default="health", help="activate --local --store dcm: DCM pool (default health)")
     ap.add_argument("--no-camera-display", action="store_true",
                     help="activate: skip the trailing SystemStorage {cameraDisplay:1} write")
+    ap.add_argument("--launch", action="store_true", help="install: launch the app after installing (U32 launch=1)")
+    ap.add_argument("--keep-staged", action="store_true",
+                    help="install: leave /download/<archive> on the watch (NoiseFit always removes it)")
     ap.add_argument("-v", "--verbose", action="store_true", help="hexdump every chunk")
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
