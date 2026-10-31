@@ -49,6 +49,12 @@ Commands (read-only unless --i-understand):
     activate --local --field K=V   write the gate field directly via --store (settings|systemstorage|dcm), no account
                                      --store S   setter to use (default settings)
                                    -- requires --i-understand
+    stat REMOTE                    is_dir (missing/dir/file) + size via open/lseek(END)/close
+    push LOCAL REMOTE              write a file: mkdir_r parents -> open(REMOTE.cache, RDWR|CREAT|TRUNC) ->
+                                   write_by_offset chunks (block_size-58) -> close -> remove old -> rename -> verify
+                                   size via lseek(END)                                     -- requires --i-understand
+    rm REMOTE                      ffi remove(path)                                        -- requires --i-understand
+                                   (push/rm refuse anything under /system: client-side safety rail)
 
 stdlib only; pyserial for --serial, bleak for --ble. Windows-friendly (no uvloop, no signals).
 """
@@ -375,9 +381,53 @@ APP_SETTINGS = "com.realthread.Settings"
 INTENT_SETTING_BATTERY = 20300
 INTENT_ACCOUNT_SET_ID = 20700
 
-# File ops (urpc/services/file.py): open flags + lseek whence
-O_RDONLY = 0
+# File ops (urpc/services/file.py:29-37): open flags (octal, POSIX-style, as the watch's dfs expects) + lseek whence
+O_RDONLY, O_WRONLY, O_RDWR = 0o0, 0o1, 0o2
+O_CREAT, O_APPEND, O_TRUNC = 0o100, 0o200, 0o1000
 SEEK_SET, SEEK_END = 0, 2
+FILE_CHUNK_OVERHEAD = 58          # wearable/files/push.py:29  FileSvc(rpc, block_size - 58)
+# Staging dir for the install archive. The real path is chosen Java-side; the dial analog uses /download/<id>.dial,
+# so /download/<basename> is the convention (docs/app-package.md section 2) [I].
+APP_STAGING_DIR = "/download"
+# Paths the client refuses to push to / rm (factory firmware + built-in apps). Not a protocol rule: a client-side
+# safety rail so a typo can never overwrite or delete a built-in app. Homebrew apps live in /user/apps, staged in
+# /download.
+PROTECTED_PREFIXES = ("/system",)
+
+# user_app_install / user_app_uninstall return codes (wearable/user_app.py:38-55, the watch-reported meanings verbatim)
+APP_INSTALL_CODES = {
+    0: "success",
+    1: "package not found",
+    2: "package not valid",
+    3: "package info load failed",
+    4: "package temporary directory make failed",
+    5: "package copy failed",
+    6: "package copy not valid",
+    7: "package extract json failed",
+    8: "old app uninstall failed",
+    9: "app resource file deployment failed",
+    10: "app info load failed",
+    11: "app data store directory creation failed",
+    12: "app list update failed",
+    101: "no memory",
+    102: "permission exception",
+    103: "unknown error",
+}
+
+
+def s32(v: int) -> int:
+    """FFI scalar returns parse as unsigned; the watch's C functions return signed ints (fd < 0, -1 = exists, ...)."""
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v >= (1 << 31) else v
+
+
+def install_code_text(code: int) -> str:
+    return APP_INSTALL_CODES.get(code, "unrecognised code (the phone maps anything unknown to 103 unknown error)")
+
+
+def is_protected(remote: str) -> bool:
+    p = "/" + remote.strip("/")
+    return p == "/" or any(p == x or p.startswith(x + "/") for x in PROTECTED_PREFIXES)
 # A self-minted, cloud-free account id for `activate`. The watch never verifies this against Noise cloud (no crypto
 # on the link, accountUuid travels as an opaque string); any stable string works. See docs/activation-flow.md.
 DEFAULT_LOCAL_UUID = "0cc1a0de-c0de-4ba1-8000-000000000001"
@@ -617,7 +667,7 @@ class Session:
     async def read_file(self, remote: str, timeout: float = 20.0) -> tuple[bytes, int]:
         r = await self.ffi("open", arg_str(remote, nul=True), arg(U32, O_RDONLY), timeout=timeout)
         fd = r[0] if r else 0
-        sfd = fd - (1 << 32) if fd >= (1 << 31) else fd       # ffi ret is unsigned; a negative fd is an error
+        sfd = s32(fd)                                         # ffi ret is unsigned; a negative fd is an error
         if sfd < 0:
             raise UrpcError(f"open({remote!r}) failed (fd={sfd})")
         try:
@@ -641,6 +691,116 @@ class Session:
                 await self.ffi("close", arg(U32, fd), timeout=timeout)
             except UrpcError:
                 pass
+
+    # file write (push) -- urpc/services/file.py FileSvc.data_write (file.py:405-528), the mirror of the read path:
+    # mkdir_r each parent -> open(<remote>.cache, RDWR|CREAT|TRUNC) -> [exception_cleanup(fd, 1)] -> write_by_offset
+    # loop (n = min(remaining, block_size-58), advance by the returned count) -> close -> if access(remote):
+    # remove(remote) -> rename(<remote>.cache, remote) -> access(remote).  The zlib variant (dec_open /
+    # dec_write_by_offset / dec_close) is an optimisation NoiseFit uses only when the data compresses >= 2x; the plain
+    # path is always valid, so the client never uses dec_*.  fs_continue_write's SHA-1 resume is skipped too (every
+    # push is a fresh write).
+    async def mkdir_parents(self, remote: str, timeout: float = 5.0) -> list[str]:
+        """file.py fs_mkdir(remote, dir=False): mkdir_r(U8[] "/a/\\0", U32 mode=0) for every parent prefix, root
+        first, *with* the trailing slash. ret 0 = created, -1 = already exists (both fine), else failure."""
+        made, prefix = [], "/"
+        for part in [p for p in remote.split("/")[1:-1] if p]:
+            prefix += part + "/"
+            r = s32((await self.ffi("mkdir_r", arg_str(prefix, nul=True), arg(U32, 0), timeout=timeout))[0])
+            if r == 0:
+                made.append(prefix)
+            elif r != -1:
+                raise UrpcError(f"mkdir_r({prefix!r}) failed (ret {r})")
+        return made
+
+    async def access(self, remote: str, timeout: float = 5.0) -> bool:
+        """file.py fs_access: access(U8[] path\\0) -> 0 = exists. One arg only on the wire (no mode)."""
+        return s32((await self.ffi("access", arg_str(remote, nul=True), timeout=timeout))[0]) == 0
+
+    async def remove(self, remote: str, timeout: float = 10.0) -> int:
+        """file.py fs_remove / files/utils.py remove: remove(U8[] path\\0) -> 0 ok, else 'no such file or opened'."""
+        return s32((await self.ffi("remove", arg_str(remote, nul=True), timeout=timeout))[0])
+
+    async def rename(self, old: str, new: str, timeout: float = 5.0) -> int:
+        """file.py fs_rename: rename(U8[] old\\0, U8[] new\\0) -> 0 ok."""
+        return s32((await self.ffi("rename", arg_str(old, nul=True), arg_str(new, nul=True), timeout=timeout))[0])
+
+    async def file_size(self, remote: str, timeout: float = 5.0) -> int:
+        """open(RDONLY) -> lseek(fd, 0, END) -> close: the size probe of the read path / file.py fs_file_size."""
+        r = await self.ffi("open", arg_str(remote, nul=True), arg(U32, O_RDONLY), timeout=timeout)
+        fd = r[0] if r else 0
+        if s32(fd) < 0:
+            raise UrpcError(f"open({remote!r}) failed (fd={s32(fd)})")
+        try:
+            return (await self.ffi("lseek", arg(U32, fd), arg(U32, 0), arg(U32, SEEK_END), timeout=timeout))[0]
+        finally:
+            try:
+                await self.ffi("close", arg(U32, fd), timeout=timeout)
+            except UrpcError:
+                pass
+
+    async def stat(self, remote: str, timeout: float = 5.0) -> dict:
+        kind = await self.is_dir(remote, timeout=timeout)
+        out = {"path": remote, "kind": {0: "missing", 1: "dir", 2: "file"}.get(kind, f"?{kind}")}
+        if kind == 2:
+            out["size"] = await self.file_size(remote, timeout=timeout)
+        return out
+
+    async def write_file(self, remote: str, data: bytes, mkdir: bool = True, timeout: float = 10.0,
+                         rename_tries: int = 10, progress=None) -> dict:
+        """Write `data` to `remote` the way FileSvc.data_write does, then verify the size via lseek(END)."""
+        res = {"remote": remote, "size": len(data)}
+        if mkdir:
+            res["mkdir"] = await self.mkdir_parents(remote, timeout=timeout)
+        cache = remote + ".cache"
+        r = await self.ffi("open", arg_str(cache, nul=True), arg(U32, O_RDWR | O_CREAT | O_TRUNC), timeout=timeout)
+        fd = r[0] if r else 0
+        if s32(fd) < 0:
+            raise UrpcError(f"open({cache!r}, RDWR|CREAT|TRUNC) failed (fd={s32(fd)})")
+        # fs_write passes failed_cleanup=True: exception_cleanup(fd, U32 1) asks the watch to delete the .cache if the
+        # link drops mid-transfer. Best effort: older firmware lacks it (empty reply) and file.py tolerates that too.
+        try:
+            res["exception_cleanup"] = s32((await self.ffi("exception_cleanup", arg(U32, fd), arg(U32, 1),
+                                                           timeout=timeout))[0])
+        except UrpcError:
+            res["exception_cleanup"] = None
+        step = max(16, self.block_size - FILE_CHUNK_OVERHEAD)
+        off, failed = 0, False
+        try:
+            while off < len(data):
+                part = data[off:off + step]
+                r = await self.ffi("write_by_offset", arg(U32, fd), arg(U32, off), arg(U8 | ARRAY, part),
+                                   arg(U32, len(part)), timeout=timeout)
+                n = s32(r[0]) if r else 0
+                if n <= 0:                                    # file.py:469  result.signed() <= 0 -> write failed
+                    raise UrpcError(f"write_by_offset at offset {off} failed (ret {n})")
+                off += n                                      # file.py:481  offset += result.signed()
+                if progress:
+                    progress(off, len(data))
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                await self.ffi("close", arg(U32, fd), timeout=timeout)
+            except UrpcError:
+                if not failed:
+                    raise
+        if await self.access(remote, timeout=timeout):
+            res["removed_old"] = await self.remove(remote, timeout=timeout)
+        # file.py retries the rename 60 x 1 s in case a stale fd still holds the target; 10 tries is plenty here.
+        rc = None
+        for _ in range(rename_tries):
+            rc = await self.rename(cache, remote, timeout=timeout)
+            if rc == 0:
+                break
+            await asyncio.sleep(1.0)
+        else:
+            raise UrpcError(f"rename({cache!r} -> {remote!r}) failed (ret {rc})")
+        if not await self.access(remote, timeout=timeout):
+            raise UrpcError(f"{remote!r} missing after rename")
+        res["remote_size"] = await self.file_size(remote, timeout=timeout)
+        res["verified"] = res["remote_size"] == len(data)
+        return res
 
     async def device_info_json(self, timeout: float = 3.0) -> dict:
         try:
@@ -879,6 +1039,10 @@ def pretty(b: bytes) -> str:
             return b.hex(" ")
 
 
+def _progress(done: int, total: int):
+    print(f"\r# {done}/{total} bytes ({100 * done // max(1, total)}%)", end="", file=sys.stderr, flush=True)
+
+
 async def run(a):
     if a.cmd == "scan":
         from bleak import BleakScanner
@@ -899,7 +1063,7 @@ async def run(a):
                 print(f"\nauto-detect failed: {e}")
         return
 
-    gated = {"call", "timesync", "account", "activate"}
+    gated = {"call", "timesync", "account", "activate", "push", "rm", "install", "uninstall", "launch", "send"}
     if a.cmd in gated and not a.i_understand:
         raise SystemExit(f"'{a.cmd}' writes to the watch; re-run with --i-understand")
 
@@ -952,6 +1116,29 @@ async def run(a):
                 with open(out, "wb") as f:
                     f.write(data)
                 print(f"# pulled {remote} -> {out}  ({len(data)}/{size} bytes, sha1 {hashlib.sha1(data).hexdigest()})")
+        elif a.cmd == "stat":
+            print(json.dumps(await sess.stat(a.path), indent=2))
+        elif a.cmd == "push":
+            import hashlib
+            with open(a.local_path, "rb") as f:
+                data = f.read()
+            res = await sess.write_file(a.remote_path, data, progress=_progress)
+            print(file=sys.stderr)
+            print(json.dumps(res, indent=2))
+            print(f"# pushed {a.local_path} -> {a.remote_path}  ({len(data)} bytes, sha1 "
+                  f"{hashlib.sha1(data).hexdigest()}); watch size {res['remote_size']} -> "
+                  f"{'VERIFIED' if res['verified'] else 'SIZE MISMATCH'}")
+            if not res["verified"]:
+                raise SystemExit(2)
+        elif a.cmd == "rm":
+            kind = await sess.is_dir(a.remote_path)
+            if kind == 0:
+                raise SystemExit(f"{a.remote_path!r} not found on watch")
+            rc = await sess.remove(a.remote_path)
+            why = "ok" if rc == 0 else "failed: no such file, directory not empty, or file is open"
+            print(f"# remove({a.remote_path!r}) -> {rc} ({why})")
+            if rc != 0:
+                raise SystemExit(2)
         elif a.cmd == "activate":
             if a.local:
                 if not a.field:
@@ -1013,6 +1200,12 @@ async def _loopback() -> dict:
     wparser, wfid, wpkt = FrameParser(), FrameIdGen(), [100]
     wstate = {"activation_time": "None", "cameraDisplay": 0}
     wfile = bytes(range(37)) * 3                          # 111-byte fake /system/apps/launcher/app.prc
+    # tiny in-memory dfs: path -> bytearray, set of dirs (no trailing slash), fd -> path
+    wfs = {"/system/apps/launcher/app.prc": bytearray(wfile)}
+    wdirs = {"/", "/system", "/system/apps", "/system/apps/launcher"}
+    wfds, wnext_fd = {}, [3]
+    wlog = {"ffi": [], "installed": [], "launched": [], "cleanup": []}
+    NEG1 = 0xFFFFFFFF                                     # -1 as the watch's U32 ret
     sess: Session
 
     def req_args(raw: bytes) -> list:
@@ -1056,25 +1249,63 @@ async def _loopback() -> dict:
             if name == "ffi":
                 a = req_args(inp)
                 fn = a[0].decode()
+                wlog["ffi"].append(fn)
+                p1 = a[1].rstrip(b"\0").decode() if len(a) > 1 and isinstance(a[1], bytes) else None
                 if fn == "_link_up":
                     rsp(pkt, arg(U32, 0))
                 elif fn == "_dev_info":
                     val = {"udbd.mtu\0": b"4096", "udbd.ver\0": b"2.4.5", "udbd.zlib.decompress\0": b"1"}[a[1].decode()]
                     rsp(pkt, arg(U32, len(val)) + arg(U8 | ARRAY, val))
                 elif fn == "is_dir":
-                    path = a[1].rstrip(b"\0").decode()
-                    rsp(pkt, arg(U32, 2 if path.endswith("app.prc") else 1))     # 2 = file, 1 = dir
+                    rsp(pkt, arg(U32, 1 if p1 in wdirs else 2 if p1 in wfs else 0))  # 0 missing, 1 dir, 2 file
                 elif fn == "open":
-                    rsp(pkt, arg(U32, 3))                 # fd = 3
+                    flags = a[2]
+                    if p1 not in wfs and not flags & O_CREAT or p1.rsplit("/", 1)[0] not in wdirs | {""}:
+                        rsp(pkt, arg(U32, NEG1))          # ENOENT -> negative fd
+                    else:
+                        if p1 not in wfs or flags & O_TRUNC:
+                            wfs[p1] = bytearray()
+                        fd = wnext_fd[0]
+                        wnext_fd[0] += 1
+                        wfds[fd] = p1
+                        rsp(pkt, arg(U32, fd))
                 elif fn == "lseek":
                     fd, off, whence = a[1], a[2], a[3]
-                    rsp(pkt, arg(U32, len(wfile) if whence == SEEK_END else off))
+                    rsp(pkt, arg(U32, len(wfs[wfds[fd]]) if whence == SEEK_END else off))
                 elif fn == "read_by_offset":
                     fd, off, n = a[1], a[2], a[4]
-                    chunk_ = wfile[off:off + min(n, 16)]  # watch may return a partial read; exercise the loop
+                    chunk_ = bytes(wfs[wfds[fd]][off:off + min(n, 16)])  # partial reads exercise the loop
                     rsp(pkt, arg(U32, len(chunk_)) + arg(U8 | ARRAY, chunk_))
-                elif fn == "close":
+                elif fn == "write_by_offset":
+                    fd, off, data, n = a[1], a[2], a[3], a[4]
+                    buf = wfs[wfds[fd]]
+                    take = min(n, len(data), 1500)        # partial writes exercise "advance by returned count"
+                    buf[off:off + take] = data[:take]
+                    rsp(pkt, arg(U32, take))
+                elif fn == "exception_cleanup":
+                    wlog["cleanup"].append((a[1], a[2]))
                     rsp(pkt, arg(U32, 0))
+                elif fn == "close":
+                    rsp(pkt, arg(U32, 0 if wfds.pop(a[1], None) else NEG1))
+                elif fn == "mkdir_r":
+                    d = p1.rstrip("/") or "/"
+                    if d in wdirs:
+                        rsp(pkt, arg(U32, NEG1))          # -1 = already exists (file.py treats it as success)
+                    else:
+                        wdirs.add(d)
+                        rsp(pkt, arg(U32, 0))
+                elif fn == "access":
+                    rsp(pkt, arg(U32, 0 if p1 in wfs or p1 in wdirs else NEG1))
+                elif fn == "remove":
+                    busy = p1 in wfds.values()
+                    rsp(pkt, arg(U32, 0 if wfs.pop(p1, None) is not None and not busy else NEG1))
+                elif fn == "rename":
+                    new = a[2].rstrip(b"\0").decode()
+                    if p1 in wfs and new not in wfs:
+                        wfs[new] = wfs.pop(p1)
+                        rsp(pkt, arg(U32, 0))
+                    else:
+                        rsp(pkt, arg(U32, NEG1))
                 else:
                     rsp(pkt, b"")
             elif name == "_link_up2":
@@ -1109,8 +1340,23 @@ async def _loopback() -> dict:
     bat = await sess.app_message(APP_LAUNCHER, INTENT_SETTING_BATTERY, {}, timeout=2)
     act = await sess.activate("TEST-UUID", timeout=2)
     pulled, psize = await sess.read_file("/system/apps/launcher/app.prc", timeout=2)
+    # write path: a 9000-byte file spans 3 block chunks (block 4096-58) and partial (1500-byte) watch writes; the
+    # parent /download/sub/ does not exist yet, and an older copy of the target is replaced.
+    blob = bytes((i * 7) & 0xFF for i in range(9000))
+    wfs["/download/sub/old.bin"] = bytearray(b"stale")
+    wdirs.update({"/download", "/download/sub"})
+    pushed = await sess.write_file("/download/sub/old.bin", blob, timeout=2)
+    pushed2 = await sess.write_file("/user/x/y.txt", b"hi", timeout=2)          # creates /user/, /user/x/
+    st_file = await sess.stat("/download/sub/old.bin", timeout=2)
+    st_dir = await sess.stat("/download", timeout=2)
+    rm_rc = await sess.remove("/user/x/y.txt", timeout=2)
+    st_gone = await sess.stat("/user/x/y.txt", timeout=2)
     return {"ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat,
-            "act": act, "pulled": pulled, "psize": psize}
+            "act": act, "pulled": pulled, "psize": psize,
+            "pushed": pushed, "pushed_bytes": bytes(wfs["/download/sub/old.bin"]), "blob": blob,
+            "pushed2": pushed2, "cache_left": sorted(p for p in wfs if p.endswith(".cache")),
+            "st_file": st_file, "st_dir": st_dir, "rm_rc": rm_rc, "st_gone": st_gone,
+            "fds_open": dict(wfds), "cleanup": wlog["cleanup"], "wlog": wlog}
 
 
 def selftest() -> int:
@@ -1170,8 +1416,36 @@ def selftest() -> int:
     check("open ffi body", ffi_input("open", arg_str("/a\0"), arg(U32, 0)).hex(" "),
           "81 04 00 " + b"open".hex(" ") + " 81 03 00 " + b"/a\0".hex(" ") + " 04 00 00 00 00")
 
+    # FFI request framing for the file-write (push / rm) path (urpc/services/file.py data_write, fs_mkdir, ...).
+    check("open flags RDWR|CREAT|TRUNC", O_RDWR | O_CREAT | O_TRUNC, 0x242)
+    check("open(write) ffi body", ffi_input("open", arg_str("/d/a.cache", nul=True),
+                                            arg(U32, O_RDWR | O_CREAT | O_TRUNC)).hex(" "),
+          "81 04 00 " + b"open".hex(" ") + " 81 0b 00 " + b"/d/a.cache\0".hex(" ") + " 04 42 02 00 00")
+    wbo = ffi_input("write_by_offset", arg(U32, 3), arg(U32, 0), arg(U8 | ARRAY, b"hi"), arg(U32, 2))
+    check("write_by_offset ffi body", wbo.hex(" "),
+          "81 0f 00 " + b"write_by_offset".hex(" ") + " 04 03 00 00 00 04 00 00 00 00 81 02 00 68 69 04 02 00 00 00")
+    # full MCF frame of one push chunk: fd 3, offset 0, data "hi"; frameId 9, pktId 7, REQ need_rsp (info 0x10)
+    check("push write frame", mcf_frame(d2d_pack(PHONE_DID, WATCH_DID, 7, REQ, False, True, urpc_req("ffi", wbo)),
+                                        9).hex(" "),
+          "fc 00 38 09 00 01 00 01 07 10 66 66 69 00 01 81 0f 00 77 72 69 74 65 5f 62 79 5f 6f 66 66 73 65 74 04 03 "
+          "00 00 00 04 00 00 00 00 81 02 00 68 69 04 02 00 00 00 26 4b cf")
+    check("mkdir_r ffi body", ffi_input("mkdir_r", arg_str("/download/", nul=True), arg(U32, 0)).hex(" "),
+          "81 07 00 " + b"mkdir_r".hex(" ") + " 81 0b 00 " + b"/download/\0".hex(" ") + " 04 00 00 00 00")
+    check("access ffi body", ffi_input("access", arg_str("/a", nul=True)).hex(" "),
+          "81 06 00 " + b"access".hex(" ") + " 81 03 00 2f 61 00")
+    check("remove ffi body", ffi_input("remove", arg_str("/a", nul=True)).hex(" "),
+          "81 06 00 " + b"remove".hex(" ") + " 81 03 00 2f 61 00")
+    check("rename ffi body", ffi_input("rename", arg_str("/a.cache", nul=True), arg_str("/a", nul=True)).hex(" "),
+          "81 06 00 " + b"rename".hex(" ") + " 81 09 00 " + b"/a.cache\0".hex(" ") + " 81 03 00 2f 61 00")
+    check("exception_cleanup ffi body", ffi_input("exception_cleanup", arg(U32, 3), arg(U32, 1)).hex(" "),
+          "81 11 00 " + b"exception_cleanup".hex(" ") + " 04 03 00 00 00 04 01 00 00 00")
+    check("s32(0xffffffff)", s32(0xFFFFFFFF), -1)
+    check("protected /system/apps/x", (is_protected("/system/apps/x"), is_protected("/"),
+                                       is_protected("/systemx/a"), is_protected("/download/a.zip")),
+          (True, True, False, False))
+
     # End-to-end loopback against a fake watch: link-up, device_info, battery, activate (20700 + cameraDisplay),
-    # and a multi-chunk file read (pull).
+    # a multi-chunk file read (pull), then the write side (push with mkdir/replace, stat, rm).
     got_e2e = asyncio.run(_loopback())
     check("loopback link-up ver", got_e2e["ver"], "2.4.5")
     check("loopback block_size", got_e2e["block"], 4096)
@@ -1184,16 +1458,57 @@ def selftest() -> int:
     check("loopback activate cameraDisplay", got_e2e["act"]["cameraDisplay_set"], "ok")
     check("loopback pull bytes", got_e2e["pulled"], bytes(range(37)) * 3)
     check("loopback pull size", got_e2e["psize"], 111)
+    pu = got_e2e["pushed"]
+    check("loopback push bytes", got_e2e["pushed_bytes"] == got_e2e["blob"], True)
+    check("loopback push verified", (pu["remote_size"], pu["verified"]), (9000, True))
+    check("loopback push replaced old", pu.get("removed_old"), 0)
+    check("loopback push mkdir (parents existed)", pu["mkdir"], [])
+    check("loopback push2 mkdir", got_e2e["pushed2"]["mkdir"], ["/user/", "/user/x/"])
+    check("loopback push exception_cleanup(fd 4, 1)", got_e2e["cleanup"][:1], [(4, 1)])  # fd 3 went to the pull
+    check("loopback no .cache left / no fd leak", (got_e2e["cache_left"], got_e2e["fds_open"]), ([], {}))
+    check("loopback stat file", got_e2e["st_file"], {"path": "/download/sub/old.bin", "kind": "file", "size": 9000})
+    check("loopback stat dir", got_e2e["st_dir"], {"path": "/download", "kind": "dir"})
+    check("loopback rm", (got_e2e["rm_rc"], got_e2e["st_gone"]["kind"]), (0, "missing"))
 
     print("\nselftest", "OK" if ok else "FAILED")
     return 0 if ok else 1
+
+
+def _check_remote(ap, remote, what: str):
+    if not remote or not remote.startswith("/"):
+        ap.error(f"{what} must be an absolute watch path starting with '/' (got {remote!r})")
+    if "\0" in remote or remote.endswith("/"):
+        ap.error(f"{what} must name a file, not a directory (got {remote!r})")
+    if is_protected(remote):
+        ap.error(f"{what} {remote!r} is under a protected prefix {PROTECTED_PREFIXES}: the client never writes or "
+                 f"deletes factory firmware/apps")
+
+
+def validate_write_args(ap, a):
+    """Check every write-side command's arguments before any transport is opened."""
+    import os
+    if a.cmd == "stat":
+        if len(a.rest) < 2 or not a.rest[1].startswith("/"):
+            ap.error("stat REMOTE required (absolute watch path)")
+    elif a.cmd == "push":
+        if len(a.rest) < 3:
+            ap.error("push LOCAL REMOTE required (e.g. push app.zip /download/app.zip)")
+        a.local_path, a.remote_path = a.rest[1], a.rest[2]
+        if not os.path.isfile(a.local_path):
+            ap.error(f"push: local file {a.local_path!r} not found")
+        _check_remote(ap, a.remote_path, "push REMOTE")
+    elif a.cmd == "rm":
+        if len(a.rest) < 2:
+            ap.error("rm REMOTE required")
+        a.remote_path = a.rest[1]
+        _check_remote(ap, a.remote_path, "rm REMOTE")
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["selftest", "scan", "gatt", "linkup", "info", "version", "dials", "apps", "ls",
                                     "caps", "call", "timesync", "env", "battery", "listen", "steps",
-                                    "account", "pull", "activate"])
+                                    "account", "pull", "activate", "stat", "push", "rm"])
     ap.add_argument("addr", nargs="?", help="BT MAC (with --rfcomm or --ble); omit with --serial")
     ap.add_argument("rest", nargs="*", help="ls: PATH; call: NAME [JSON|hex:..]")
     ap.add_argument("--service", help="vendor service UUID (16-bit like 0800 or full)")
@@ -1238,6 +1553,7 @@ def main(argv=None):
         ap.error("pull REMOTE [LOCAL] required (e.g. pull /system/apps/com.realthread.Calculator/app.prc)")
     if a.cmd == "activate" and a.local and not a.field:
         ap.error("activate --local needs --field KEY=VALUE (see docs/activation-flow.md)")
+    validate_write_args(ap, a)
     asyncio.run(run(a))
     return 0
 
