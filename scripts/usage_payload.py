@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""Build the compact Claude-usage payload rendered by the on-watch app `com.claude.usage`.
+
+Data contract: docs/claude-app-design.md (schema v1). Aggregation is claude_usage.py's (imported, not copied);
+this file only reshapes its output into short integer keys and keeps the JSON well under 2 KB.
+
+    {"v":1,"ts":1793480000,"day":20261031,"act":1,
+     "today":{"tok":149831552,"in":3546,"out":578818,"cache":149249188,"sess":1},
+     "week":{"tok":1260520658,"sess":6,"days":[...7 ints, oldest..today]},
+     "month":{"tok":2900000000},"model":"opus-5","s":"Today 150M tok 1s | 7d 1.3B"}
+
+`today.cost_cents` appears only with --prices FILE (JSON {"model-substring": [in, out, cache_write, cache_read]}
+in USD per million tokens; first matching substring wins). No prices are hard-coded here.
+
+Month total: a full 32-day log scan is slow (tens of seconds on this laptop), so it runs at most once per local day;
+other runs merge the fast 8-day scan into a per-day cache at ~/.rea_watch_usage_days.json.
+
+Usage:
+  python -I scripts/usage_payload.py --print        # build from local logs, print compact JSON
+  python -I scripts/usage_payload.py --selftest     # offline: schema check on a fake aggregate
+  options: --root DIR  --prices FILE  --no-month
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCHEMA_VERSION = 1
+MAX_BYTES = 2048          # hard ceiling; real payloads are ~300 bytes
+S_MAX = 40                # fallback summary line length
+MODEL_MAX = 16
+DAYS_CACHE = os.path.join(os.path.expanduser("~"), ".rea_watch_usage_days.json")
+MONTH_SCAN_DAYS = 32      # a calendar month is <= 31 days, +1 for the mtime filter edge
+
+
+def _load_usage_module():
+    """Import claude_usage.py by path so this works under `python -I` (no script dir on sys.path)."""
+    name = "claude_usage"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, "claude_usage.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cu = _load_usage_module()
+
+
+# ------------------------------------------------------------------------------------------------ helpers
+
+def short_model(name):
+    """claude-opus-5-5 -> opus-5.5, claude-sonnet-4-5-20250929 -> sonnet-4.5, claude-opus-5 -> opus-5."""
+    if not name:
+        return "?"
+    n = name.lower()
+    if n.startswith("claude-"):
+        n = n[7:]
+    n = re.sub(r"-\d{8}$", "", n)
+    m = re.match(r"^([a-z]+)-(\d+)-(\d+)$", n)
+    if m:
+        n = "%s-%s.%s" % m.groups()
+    return n[:MODEL_MAX]
+
+
+def load_prices(path):
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as f:
+        table = json.load(f)
+    out = []
+    for k, v in table.items():
+        if not (isinstance(v, list) and len(v) == 4 and all(isinstance(x, (int, float)) for x in v)):
+            raise ValueError("prices[%r] must be [in, out, cache_write, cache_read] USD/MTok" % k)
+        out.append((k.lower(), v))
+    return out
+
+
+def cost_cents(msgs, day, prices):
+    """Today's estimated cost in integer cents, or None if any model has no price."""
+    if not prices:
+        return None
+    usd = 0.0
+    for rec in msgs.values():
+        if rec[0] != day:
+            continue
+        model = rec[1].lower()
+        p = next((v for k, v in prices if k in model), None)
+        if p is None:
+            return None
+        usd += sum(rec[3 + i] * p[i] for i in range(4)) / 1e6
+    return int(round(usd * 100))
+
+
+def top_model(msgs, today, week_start):
+    """Model with the most tokens today; falls back to the last 7 days."""
+    for since in (today, week_start):
+        acc = {}
+        for rec in msgs.values():
+            if rec[0] >= since:
+                acc[rec[1]] = acc.get(rec[1], 0) + sum(rec[3:7])
+        if acc:
+            return max(acc.items(), key=lambda kv: kv[1])[0]
+    return None
+
+
+def summary(td_tok, td_sess, wk_tok):
+    s = "Today %s tok %ds | 7d %s" % (cu.human(td_tok), td_sess, cu.human(wk_tok))
+    return s[:S_MAX]
+
+
+# ------------------------------------------------------------------------------------------------ month cache
+
+def _read_cache(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            c = json.load(f)
+        if isinstance(c, dict) and isinstance(c.get("days"), dict):
+            return c
+    except (OSError, ValueError):
+        pass
+    return {"days": {}, "full_scan": None}
+
+
+def _write_cache(path, c):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(c, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass  # cache is an optimisation only
+
+
+def month_tokens(root, per_day_recent, today_iso, cache_path=DAYS_CACHE):
+    """Calendar-month-to-date tokens. Full 32-day scan once per local day, else merge the fresh 8-day per_day."""
+    c = _read_cache(cache_path)
+    if c.get("full_scan") != today_iso:
+        msgs, stats, latest, now = cu.scan(root, MONTH_SCAN_DAYS, None)
+        per_day = cu.aggregate(msgs, stats, latest, now)["per_day"]
+        c = {"days": {d: v["total"] for d, v in per_day.items()}, "full_scan": today_iso}
+    for d, v in per_day_recent.items():
+        c["days"][d] = v["total"]
+    cutoff = (datetime.strptime(today_iso, "%Y-%m-%d").date() - timedelta(days=40)).isoformat()
+    c["days"] = {d: t for d, t in c["days"].items() if d >= cutoff}
+    _write_cache(cache_path, c)
+    month = today_iso[:7]
+    return sum(t for d, t in c["days"].items() if d.startswith(month))
+
+
+# ------------------------------------------------------------------------------------------------ payload
+
+def build_payload(agg, msgs, month_tok, now=None, prices=None):
+    """agg = claude_usage.aggregate(...) output; msgs = claude_usage.scan(...) records (for model / cost)."""
+    now = now if now is not None else time.time()
+    today = datetime.fromtimestamp(now).astimezone().date()
+    t_iso = today.isoformat()
+    w_iso = (today - timedelta(days=6)).isoformat()
+    td, wk = agg["today"], agg["last_7d"]
+    per_day = agg.get("per_day") or {}
+    days = [int((per_day.get((today - timedelta(days=6 - i)).isoformat()) or {}).get("total", 0))
+            for i in range(7)]
+    p = {
+        "v": SCHEMA_VERSION,
+        "ts": int(now),
+        "day": int(today.strftime("%Y%m%d")),
+        "act": 1 if agg.get("active_now") else 0,
+        "today": {
+            "tok": int(td["total"]),
+            "in": int(td["input"]),
+            "out": int(td["output"]),
+            "cache": int(td["cache_create"] + td["cache_read"]),
+            "sess": int(td["sessions"]),
+        },
+        "week": {"tok": int(wk["total"]), "sess": int(wk["sessions"]), "days": days},
+        "month": {"tok": int(month_tok)},
+        "model": short_model(top_model(msgs, t_iso, w_iso)),
+        "s": summary(td["total"], td["sessions"], wk["total"]),
+    }
+    cc = cost_cents(msgs, t_iso, prices)
+    if cc is not None:
+        p["today"]["cost_cents"] = cc
+    return p
+
+
+def dumps(p):
+    """Canonical wire form: compact separators, ASCII only."""
+    return json.dumps(p, separators=(",", ":"), ensure_ascii=True)
+
+
+def validate(p):
+    """Return a list of schema errors (empty = valid v1 payload)."""
+    errs = []
+
+    def need_int(path, v, minimum=0):
+        if not isinstance(v, int) or isinstance(v, bool):
+            errs.append("%s must be int, got %r" % (path, type(v).__name__))
+        elif v < minimum:
+            errs.append("%s must be >= %d" % (path, minimum))
+
+    if not isinstance(p, dict):
+        return ["payload is not an object"]
+    allowed = {"v", "ts", "day", "act", "today", "week", "month", "model", "s"}
+    extra = set(p) - allowed
+    if extra:
+        errs.append("unknown top-level keys: %s" % sorted(extra))
+    if p.get("v") != SCHEMA_VERSION:
+        errs.append("v must be %d" % SCHEMA_VERSION)
+    need_int("ts", p.get("ts"), 1)
+    need_int("day", p.get("day"), 20000101)
+    if p.get("act") not in (0, 1):
+        errs.append("act must be 0 or 1")
+    shapes = {"today": ("tok", "in", "out", "cache", "sess"), "week": ("tok", "sess"), "month": ("tok",)}
+    optional = {"today": ("cost_cents",), "week": ("days",), "month": ()}
+    for sect, keys in shapes.items():
+        d = p.get(sect)
+        if not isinstance(d, dict):
+            errs.append("%s must be an object" % sect)
+            continue
+        for k in keys:
+            need_int("%s.%s" % (sect, k), d.get(k))
+        extra = set(d) - set(keys) - set(optional[sect])
+        if extra:
+            errs.append("%s has unknown keys %s" % (sect, sorted(extra)))
+        if "cost_cents" in d:
+            need_int("%s.cost_cents" % sect, d["cost_cents"])
+    days = (p.get("week") or {}).get("days")
+    if days is not None:
+        if not (isinstance(days, list) and len(days) == 7):
+            errs.append("week.days must be a list of 7 ints")
+        else:
+            for i, v in enumerate(days):
+                need_int("week.days[%d]" % i, v)
+    t, w, m = (p.get(k) or {} for k in ("today", "week", "month"))
+    if isinstance(t.get("tok"), int) and isinstance(w.get("tok"), int) and t["tok"] > w["tok"]:
+        errs.append("today.tok > week.tok")
+    if isinstance(t.get("tok"), int) and isinstance(m.get("tok"), int) and t["tok"] > m["tok"]:
+        errs.append("today.tok > month.tok")
+    if not isinstance(p.get("model"), str) or not 0 < len(p["model"]) <= MODEL_MAX:
+        errs.append("model must be a 1..%d char string" % MODEL_MAX)
+    if not isinstance(p.get("s"), str) or len(p["s"]) > S_MAX:
+        errs.append("s must be a string <= %d chars" % S_MAX)
+    n = len(dumps(p).encode())
+    if n > MAX_BYTES:
+        errs.append("serialized payload is %d bytes (> %d)" % (n, MAX_BYTES))
+    return errs
+
+
+def build(root=cu.DEFAULT_ROOT, prices_path=None, with_month=True):
+    """Scan local logs and return the payload dict. Raises RuntimeError if the log dir is missing."""
+    if not os.path.isdir(root):
+        raise RuntimeError("no Claude Code logs at %s" % root)
+    msgs, stats, latest, now = cu.scan(root, 8, None)
+    agg = cu.aggregate(msgs, stats, latest, now)
+    today_iso = datetime.fromtimestamp(now).astimezone().date().isoformat()
+    month_tok = month_tokens(root, agg["per_day"], today_iso) if with_month else 0
+    # month can never be below the fresh window's in-month days (cache write failure, clock skew)
+    month_tok = max(month_tok, sum(v["total"] for d, v in agg["per_day"].items() if d.startswith(today_iso[:7])))
+    p = build_payload(agg, msgs, month_tok, now=now, prices=load_prices(prices_path))
+    errs = validate(p)
+    if errs:
+        raise RuntimeError("payload failed schema check: %s" % "; ".join(errs))
+    return p
+
+
+# ------------------------------------------------------------------------------------------------ selftest
+
+def selftest():
+    fails = []
+
+    def check(name, cond):
+        print("%-46s %s" % (name, "ok" if cond else "FAIL"))
+        if not cond:
+            fails.append(name)
+
+    now = time.time()
+    today = datetime.fromtimestamp(now).astimezone().date()
+    d = lambda back: (today - timedelta(days=back)).isoformat()
+    # fake scan records: [day, model, session, in, out, cache_create, cache_read]
+    msgs = {
+        "m1": [d(0), "claude-opus-5-5", "s1", 1200, 34000, 50000, 1900000],
+        "m2": [d(0), "claude-opus-5-5", "s2", 800, 12000, 20000, 700000],
+        "m3": [d(0), "claude-sonnet-4-5-20250929", "s2", 100, 2000, 0, 50000],
+        "m4": [d(2), "claude-fable-5-1", "s3", 5000, 90000, 400000, 9000000],
+        "m5": [d(6), "claude-opus-5-5", "s4", 10, 10, 10, 10],
+        "m6": [d(9), "claude-opus-5-5", "s5", 1, 1, 1, 1],          # outside the 7-day window
+    }
+    stats = {"files": 2, "bytes": 0, "lines": 0, "bad_lines": 0, "active_files": 1}
+    agg = cu.aggregate(msgs, stats, now - 60, now)
+    month_tok = sum(sum(r[3:7]) for r in msgs.values() if r[0][:7] == today.isoformat()[:7])
+    month_tok = max(month_tok, agg["last_7d"]["total"])   # fake month spans the whole window
+    prices_file = os.path.join(os.environ.get("TEMP") or os.environ.get("TMPDIR") or "/tmp",
+                               "rea_usage_prices_selftest.json")
+    with open(prices_file, "w", encoding="utf-8") as f:
+        json.dump({"opus": [5, 25, 6.25, 0.5], "sonnet": [3, 15, 3.75, 0.3]}, f)
+    try:
+        prices = load_prices(prices_file)
+    finally:
+        os.remove(prices_file)
+
+    p = build_payload(agg, msgs, month_tok, now=now, prices=prices)
+    wire = dumps(p)
+    print("payload (%d bytes): %s" % (len(wire.encode()), wire))
+    errs = validate(p)
+    for e in errs:
+        print("  schema error: %s" % e)
+    check("schema v1 valid", not errs)
+    check("size < 2 KB", len(wire.encode()) < MAX_BYTES)
+    want_today = sum(sum(msgs[k][3:7]) for k in ("m1", "m2", "m3"))
+    check("today.tok == sum of today's records", p["today"]["tok"] == want_today)
+    check("today.in/out/cache add up to tok",
+          p["today"]["in"] + p["today"]["out"] + p["today"]["cache"] == p["today"]["tok"])
+    check("today.sess == 2 distinct sessions", p["today"]["sess"] == 2)
+    check("week.sess == 4 (s1..s4, not s5)", p["week"]["sess"] == 4)
+    check("week.days[-1] == today.tok", p["week"]["days"][-1] == p["today"]["tok"])
+    check("week.days sums to week.tok", sum(p["week"]["days"]) == p["week"]["tok"])
+    check("model == opus-5.5 (top today)", p["model"] == "opus-5.5")
+    check("s <= 40 chars", len(p["s"]) <= S_MAX)
+    check("act == 1", p["act"] == 1)
+    check("cost_cents is int", isinstance(p["today"].get("cost_cents"), int))
+    check("short_model(sonnet dated) == sonnet-4.5", short_model("claude-sonnet-4-5-20250929") == "sonnet-4.5")
+    check("short_model(claude-opus-5) == opus-5", short_model("claude-opus-5") == "opus-5")
+    check("json round-trip identical", json.loads(wire) == p)
+    # negative cases: the validator must catch shape errors
+    bad = json.loads(wire)
+    bad["today"]["tok"] = 1.5
+    check("rejects float today.tok", bool(validate(bad)))
+    bad = json.loads(wire)
+    del bad["week"]["sess"]
+    check("rejects missing week.sess", bool(validate(bad)))
+    bad = json.loads(wire)
+    bad["s"] = "x" * 41
+    check("rejects 41-char summary", bool(validate(bad)))
+    bad = json.loads(wire)
+    bad["v"] = 2
+    check("rejects schema v2", bool(validate(bad)))
+    # no prices -> no cost key
+    check("cost_cents omitted without prices",
+          "cost_cents" not in build_payload(agg, msgs, month_tok, now=now)["today"])
+    print("SELFTEST %s (%d checks failed)" % ("PASS" if not fails else "FAIL", len(fails)))
+    return 0 if not fails else 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--print", action="store_true", help="build from local logs and print the compact JSON")
+    g.add_argument("--selftest", action="store_true", help="offline schema check on a fake aggregate")
+    ap.add_argument("--root", default=cu.DEFAULT_ROOT, help="Claude projects dir (default %(default)s)")
+    ap.add_argument("--prices", metavar="FILE", help="JSON USD/MTok table to add today.cost_cents")
+    ap.add_argument("--no-month", action="store_true", help="skip the month total (month.tok = in-window only)")
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    try:
+        p = build(a.root, a.prices, not a.no_month)
+    except (RuntimeError, ValueError, OSError) as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    print(dumps(p))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
