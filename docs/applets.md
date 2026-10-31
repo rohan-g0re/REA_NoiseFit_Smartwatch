@@ -631,7 +631,8 @@ python scripts/applet_tool.py unpack a12345.bin --out unpacked/                 
 python scripts/applet_tool.py dial-upload a12345.bin --name a12345.bin --addr <MAC>          # dry run: prints D1, packet count, D4
 python scripts/applet_tool.py dial-upload a12345.bin --name a12345.bin --send --addr <MAC>   # transmit
 python scripts/applet_tool.py caps --addr <MAC>                                  # watch-dial + min_program inquire
-python scripts/applet_tool.py dial-upload a12345.bin --name a12345.bin --set --addr <MAC>    # SET dial_name = a12345.bin
+python scripts/applet_tool.py dial-set a12345.bin --set --addr <MAC>                       # SET dial_name = a12345.bin
+# (or in one go: dial-upload a12345.bin --name a12345.bin --send --set)
 ```
 
 `a12345.zip` is from Creek's public `androidSDKDemo/app/src/main/assets/` (466×466, ats3085c, frame_version 1). If
