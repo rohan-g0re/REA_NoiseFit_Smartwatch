@@ -1,0 +1,12 @@
+# upstream clone, re-clone from github.com/morluto/rea
+rea/
+# downloaded toolchain (node, jdk, jadx, adb, rea-agents npm install)
+tools/
+# NoiseFit APK, extracted splits, dex, native libs, jadx output (300 MB+)
+apk/
+# browser automation artifacts
+.playwright-mcp/
+__pycache__/
+*.pyc
+graphify-out/
+logs/
