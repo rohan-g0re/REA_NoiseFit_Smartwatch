@@ -1,5 +1,13 @@
 # Feature design: "Claude on the wrist" for the ColorFit Pro 6 Max
 
+> **Decision 2026-10-31 (overrides the tiers below):** no app on the iPhone, nothing that expires, the Claude usage
+> entry on the watch must keep working permanently. Therefore the data path is stock NoiseFit only:
+> (1) **Calendar channel, persistent:** PC → `usage.ics` on the gist → iPhone subscribed calendar (built-in) →
+> NoiseFit calendar sync → the watch's Calendar app shows "Claude …" entries (`scripts/publish_usage.py`,
+> `docs/ios-calendar-recipe.md`). (2) **Notification channel, instant:** iOS Shortcuts → NoiseFit mirror
+> (`docs/ios-shortcut-recipe.md`). The iOS bridge app (`ios/ClaudeWrist`, Tier 1) is parked. The applet track
+> (`docs/applets.md`) continues as firmware-level reverse engineering for a watch-resident program.
+
 Goal (Rohan, 2026-10-31): press the right button → a menu/feature list we control, with a **Claude** entry that shows
 usage of his Claude sessions. Watch lives next to the **phone** (internet), not the laptop.
 
