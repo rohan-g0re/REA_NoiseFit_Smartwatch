@@ -1,0 +1,9 @@
+{
+  "id": "com.claude.hello",
+  "name": "Hello Claude",
+  "version": "1.0.0",
+  "uri": "com.claude.hello",
+  "vendor": "rea_watch",
+  "type": "user",
+  "icon": "claude_l.png"
+}
