@@ -25,7 +25,7 @@ param(
     [string]$RepairScript = 'C:\Users\user\AppData\Local\Temp\claude\C--Users-rohan-Desktop-Work-STUFF-Projects-REA-Watch\885a1433-37cf-4c7c-ab26-1e3902cfd3ac\scratchpad\clean_ble\repair_ble.py'
 )
 
-if (-not $LaunchUri) { $LaunchUri = $AppId }
+if (-not $LaunchUri) { $LaunchUri = "prc:///user/apps/$AppId/app.prc" }
 $Client = Join-Path $PSScriptRoot 'dfuture_client.py'
 $Pusher = Join-Path $PSScriptRoot 'push_usage_watch.py'
 $Noise = 'NotSpecified|CategoryInfo|FullyQualified|At line|~~~~|^\+'
