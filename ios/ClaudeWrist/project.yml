@@ -1,0 +1,86 @@
+# XcodeGen spec. Generate with `xcodegen generate`, then run `pod install`
+# (CocoaPods edits the generated project, so re-run it after every generate).
+name: ClaudeWrist
+
+options:
+  bundleIdPrefix: com.example
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    # Placeholder: put your Apple team ID here, or pick the team in
+    # Xcode > target > Signing & Capabilities. A free Personal Team works
+    # (profiles expire after 7 days). See README-mac.md.
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_BITCODE: NO
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    # CocoaPods' embed-frameworks script writes outside the script sandbox (Xcode 15+).
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # Architectures: CreekSDK's vendored frameworks are arm64-apple-ios (device) only.
+    # Intentionally NOT setting VALID_ARCHS (deprecated; ignore the podspec's value) or
+    # EXCLUDED_ARCHS[sdk=iphonesimulator*] = arm64: excluding arm64 on the simulator only
+    # yields an x86_64 slice that still cannot link Creek. Build for a real iPhone.
+    # Without `pod install`, `#if canImport(CreekSDK)` falls back to the Preview bridge
+    # and the simulator is fine for UI-only checks.
+
+targets:
+  ClaudeWrist:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/ClaudeWrist
+      - path: Sources/Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.claudewrist
+        PRODUCT_NAME: ClaudeWrist
+        INFOPLIST_FILE: Config/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/ClaudeWrist.entitlements
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO
+    dependencies:
+      - target: ClaudeWristWidget
+        embed: true
+        codeSign: true
+
+  ClaudeWristWidget:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/ClaudeWristWidget
+      - path: Sources/Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.claudewrist.widget
+        PRODUCT_NAME: ClaudeWristWidget
+        INFOPLIST_FILE: Config/Widget-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/ClaudeWristWidget.entitlements
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
+        ENABLE_BITCODE: NO
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+
+schemes:
+  ClaudeWrist:
+    build:
+      targets:
+        ClaudeWrist: all
+        ClaudeWristWidget: all
+    run:
+      config: Debug
+    archive:
+      config: Release

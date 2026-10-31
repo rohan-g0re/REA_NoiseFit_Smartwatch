@@ -1,0 +1,26 @@
+# CocoaPods for ClaudeWrist. Run after `xcodegen generate`:
+#   pod install && open ClaudeWrist.xcworkspace
+platform :ios, '16.0'
+use_frameworks!
+
+project 'ClaudeWrist.xcodeproj'
+
+# Device-only: CreekSDK's vendored Flutter/Creek frameworks are arm64-apple-ios.
+target 'ClaudeWrist' do
+  pod 'CreekSDK', :git => 'https://github.com/creekwearable/CreekSDK.git', :tag => '0.1.91'
+end
+
+# ClaudeWristWidget intentionally has no pods (it must not link CreekSDK).
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['ENABLE_BITCODE'] = 'NO'
+      # Floor every pod at iOS 16.0 (CreekSDK's podspec declares 13.0).
+      current = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
+      if current.nil? || Gem::Version.new(current) < Gem::Version.new('16.0')
+        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
+      end
+    end
+  end
+end
