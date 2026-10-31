@@ -1,0 +1,66 @@
+{
+  "frame_version": 1,
+  "dial_version": 1,
+  "name": "claude_face_466x466",
+  "preview": "preview_0565.png",
+  "dial_type": 1,
+  "resolution_ratio": "466x466",
+  "platform": "ats3085c",
+  "size": 0,
+  "describe_name": "Claude",
+  "enable_pic_compress": 0,
+  "item": [
+    {
+      "widget": "icon",
+      "type": "background",
+      "x": 0,
+      "y": 0,
+      "w": 466,
+      "h": 466,
+      "picture": "background_0565.png"
+    },
+    {
+      "widget": "text",
+      "type": "time",
+      "x": 105,
+      "y": 182,
+      "w": 255,
+      "h": 102,
+      "fontnum": 11,
+      "unit_count": 10,
+      "font": "time",
+      "enable_font": 0,
+      "min_numwidth": 5,
+      "align": "center"
+    },
+    {
+      "widget": "text",
+      "type": "day",
+      "x": 208,
+      "y": 307,
+      "w": 50,
+      "h": 51,
+      "fontnum": 10,
+      "font": "day",
+      "enable_font": 0,
+      "min_numwidth": 2,
+      "align": "center"
+    }
+  ],
+  "fade_item": [
+    {
+      "widget": "text",
+      "type": "time",
+      "x": 105,
+      "y": 182,
+      "w": 255,
+      "h": 102,
+      "fontnum": 11,
+      "unit_count": 10,
+      "font": "Fade_Time",
+      "enable_font": 0,
+      "min_numwidth": 5,
+      "align": "center"
+    }
+  ]
+}
