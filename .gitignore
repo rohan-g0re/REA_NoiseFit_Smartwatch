@@ -11,3 +11,13 @@ __pycache__/
 graphify-out/
 logs/
 .ble_mcp/
+
+# blutter checkout/output and decompiled sources (never commit)
+blutter/
+out_*/
+jadx*/
+*.xapk
+*.xapk.part*
+*.apk
+libapp.so
+libflutter.so
