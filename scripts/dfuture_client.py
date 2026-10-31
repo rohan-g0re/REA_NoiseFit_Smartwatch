@@ -62,6 +62,9 @@ Commands (read-only unless --i-understand):
     uninstall APPID                ffi user_app_uninstall(id\0) (refuses com.realthread.* / launcher)
                                                                                            -- requires --i-understand
     launch URI                     ffi app_launch(uri\0), 1 = success                      -- requires --i-understand
+    send APPID INTENT [JSON]       app message {"intent","data","taskId"} to watch app APPID (msg_recv_ubjson), print
+                                   the reply carrying the same taskId; JSON may be @file.json; --no-reply = taskId -1,
+                                   --timeout S bounds the wait                             -- requires --i-understand
 
 stdlib only; pyserial for --serial, bleak for --ble. Windows-friendly (no uvloop, no signals).
 """
@@ -1224,6 +1227,14 @@ async def run(a):
             print(f"# app_launch({a.name!r}) -> {rc} ({'success' if rc == 1 else 'failed'}; 1 = success)")
             if rc != 1:
                 raise SystemExit(2)
+        elif a.cmd == "send":
+            # Phone -> watch app message, the same msg_recv_ubjson envelope NoiseFit uses (Session.app_message).
+            # [?] Whether a homebrew app replies, and with what, is up to the app: the client waits for a watch->phone
+            # message carrying the same taskId (RttMsgUtil convention). --no-reply sends taskId -1 (fire-and-forget).
+            r = await sess.app_message(a.name, a.intent, a.send_data, want_reply=not a.no_reply,
+                                       timeout=a.timeout)
+            print(json.dumps(r, indent=2, ensure_ascii=False) if r is not None else
+                  f"# sent intent {a.intent} to {a.name!r} (no reply requested)")
         elif a.cmd == "activate":
             if a.local:
                 if not a.field:
@@ -1430,16 +1441,21 @@ async def _loopback() -> dict:
                 rsp(pkt, b"ok")
             elif name == "msg_recv_ubjson":
                 env = ubjson_loadb(inp)
+                wlog.setdefault("msg_in", []).append((env["to"], env["body"]["content"]["msg"]))
                 msg = json.loads(env["body"]["content"]["msg"])
                 rsp(pkt, ubjson_dumpb(APP_SEND_MSG_SUCCESS))
-                if msg["intent"] == INTENT_ACCOUNT_SET_ID:
+                if msg["taskId"] == -1:
+                    continue                               # fire-and-forget: no reply
+                if env["to"] not in (APP_LAUNCHER, APP_SETTINGS):
+                    data = {"echo": msg["data"]}           # fake homebrew app: echo the data back
+                elif msg["intent"] == INTENT_ACCOUNT_SET_ID:
                     wstate["activation_time"] = "2026-01-02T03:04:05"     # watch flips the gate on ACCOUNT_SET_ID
                     data = {"state": 0}
                 else:
                     data = {"battery": 87, "chargeState": 1}
                 reply = {"intent": msg["intent"], "data": data, "taskId": msg["taskId"]}
                 m = ubjson_dumpb(json.dumps(reply))
-                back = {"from": "launcher", "to": "phone", "body": {"tag": "message", "content": {
+                back = {"from": env["to"], "to": "phone", "body": {"tag": "message", "content": {
                     "app": "local.control", "total": len(m), "msg": m, "index": len(m), "timestamp": 1}}}
                 wpkt[0] += 1
                 watch_send(d2d_pack(WATCH_DID, PHONE_DID, wpkt[0], REQ, False, True,
@@ -1471,7 +1487,10 @@ async def _loopback() -> dict:
     launch_bad = await sess.app_launch("com.nope", timeout=2)
     un_ok = await sess.app_uninstall("com.claude.hello", timeout=2)
     un_again = await sess.app_uninstall("com.claude.hello", timeout=2)
-    return {"inst": inst, "bad": bad, "launch_ok": launch_ok, "launch_bad": launch_bad, "un_ok": un_ok,
+    # send: phone -> homebrew app message (taskId 3 after battery=1, activate=2), then a fire-and-forget one
+    sent = await sess.app_message("com.claude.hello", 1, {"text": "hi"}, timeout=2)
+    sent_nr = await sess.app_message("com.claude.hello", 2, {}, want_reply=False, timeout=2)
+    return {"sent": sent, "sent_nr": sent_nr, "msg_in": wlog["msg_in"][-2:], "inst": inst, "bad": bad, "launch_ok": launch_ok, "launch_bad": launch_bad, "un_ok": un_ok,
             "un_again": un_again, "download_left": sorted(p for p in wfs if p.startswith("/download/") and
                                                           not p.startswith("/download/sub/")),
             "launched": list(wlog["launched"]), "installed_after": list(wlog["installed"]),
@@ -1623,6 +1642,17 @@ def selftest() -> int:
           ["com.claude.hello", "com.claude.hello"])
     check("loopback uninstall (0, then 1 not found)", (got_e2e["un_ok"], got_e2e["un_again"]), (0, 1))
     check("loopback apps: no fd leak", (got_e2e["installed_after"], got_e2e["fds_after_apps"]), ([], {}))
+    check("loopback send text on the wire", got_e2e["msg_in"],
+          [("com.claude.hello", b'{"intent": 1, "data": {"text": "hi"}, "taskId": 3}'),
+           ("com.claude.hello", b'{"intent": 2, "data": {}, "taskId": -1}')])
+    check("loopback send reply", got_e2e["sent"], {"intent": 1, "data": {"echo": {"text": "hi"}}, "taskId": 3})
+    check("loopback send --no-reply", got_e2e["sent_nr"], None)
+    # send envelope to a homebrew app, byte-exact (same encoder the launcher vector above was checked against)
+    check("send envelope ubjson", ubjson_dumpb(app_msg_envelope("com.claude.hello", b'{"a":1}', 1700000000000)).hex(),
+          "7b550466726f6d53550570686f6e655502746f535510" + b"com.claude.hello".hex() + "5504626f64797b5503746167535507"
+          "6d6573736167655507636f6e74656e747b5503617070535510" + b"com.claude.hello".hex() +
+          "5505746f74616c550755036d73675b24552355077b2261223a317d5505696e6465785507550974696d657374616d704c0000018b"
+          "cfe568007d7d7d")
 
     print("\nselftest", "OK" if ok else "FAILED")
     return 0 if ok else 1
@@ -1677,6 +1707,25 @@ def validate_write_args(ap, a):
             ap.error(f"{a.cmd} {'APPID' if a.cmd == 'uninstall' else 'URI'} required")
         if a.cmd == "uninstall" and a.name.startswith(PROTECTED_APP_PREFIXES):
             ap.error(f"uninstall: {a.name!r} is a built-in app ({PROTECTED_APP_PREFIXES}); the client refuses it")
+    elif a.cmd == "send":
+        if len(a.rest) < 3:
+            ap.error("send APPID INTENT [JSON|@file.json] required (e.g. send com.claude.hello 1 '{\"text\":\"hi\"}')")
+        try:
+            a.intent = int(a.rest[2], 0)
+        except ValueError:
+            ap.error(f"send: INTENT must be an integer (got {a.rest[2]!r})")
+        raw = a.rest[3] if len(a.rest) > 3 else "{}"
+        try:
+            if raw.startswith("@"):
+                with open(raw[1:], encoding="utf-8") as f:
+                    raw = f.read()
+            a.send_data = json.loads(raw)
+        except (OSError, ValueError) as e:
+            ap.error(f"send: JSON data invalid ({e})")
+        if not isinstance(a.send_data, dict):
+            ap.error("send: JSON data must be an object ({...}); NoiseFit's message 'data' is always a dict")
+    if a.cmd != "send" and a.no_reply:
+        ap.error("--no-reply only applies to send")
 
 
 def main(argv=None):
@@ -1684,7 +1733,7 @@ def main(argv=None):
     ap.add_argument("cmd", choices=["selftest", "scan", "gatt", "linkup", "info", "version", "dials", "apps", "ls",
                                     "caps", "call", "timesync", "env", "battery", "listen", "steps",
                                     "account", "pull", "activate", "stat", "push", "rm", "install", "uninstall",
-                                    "launch"])
+                                    "launch", "send"])
     ap.add_argument("addr", nargs="?", help="BT MAC (with --rfcomm or --ble); omit with --serial")
     ap.add_argument("rest", nargs="*", help="ls: PATH; call: NAME [JSON|hex:..]")
     ap.add_argument("--service", help="vendor service UUID (16-bit like 0800 or full)")
@@ -1711,6 +1760,7 @@ def main(argv=None):
     ap.add_argument("--launch", action="store_true", help="install: launch the app after installing (U32 launch=1)")
     ap.add_argument("--keep-staged", action="store_true",
                     help="install: leave /download/<archive> on the watch (NoiseFit always removes it)")
+    ap.add_argument("--no-reply", action="store_true", help="send: fire-and-forget (taskId -1), do not wait")
     ap.add_argument("-v", "--verbose", action="store_true", help="hexdump every chunk")
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
