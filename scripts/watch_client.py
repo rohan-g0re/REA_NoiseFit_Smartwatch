@@ -10,7 +10,8 @@ State after cloud session 3 (see docs/protocol.md, docs/creek.proto):
   * UNKNOWN: the Creek frame header byte layout (fields cmdId, cmdType, dataLen,
     checksum, version are named in creek_head_model.dart), the checksum algorithm and
     the integer cmdId/cmdType values. They live only in Dart AOT code (libapp.so) and
-    were not recovered in session 3 (blutter could not be run). So there is NO built-in
+    were not recovered in sessions 3 or 4 (blutter was refused by the cloud permission
+    system both times; session 4's capstone pass found no standard CRC constant). So there is NO built-in
     default layout: build_frame() needs an explicit --layout taken from a capture, and
     `infer` / `decode` help derive that layout from captured frames.
 
@@ -287,6 +288,26 @@ def checksum_value(layout, values, payload):
     return None, None
 
 
+# Session 4: CmdType identifiers seen in both libapp.so builds. INFERRED to be a
+# fragment-position enum (noCrc* = checksum skipped). Integer values UNKNOWN: map them
+# with --cmd-type from a capture. This only fixes the ORDER of fragments for fragment().
+CMD_TYPE_NAMES = ("start", "middle", "end", "noCrcStart", "noCrcMiddle", "noCrcEnd")
+
+
+def fragment(payload, mtu, layout):
+    """Split a payload into (position, chunk) pieces, assuming each ATT write carries one
+    header + chunk (INFERRED from CmdType names, unverified). The ATT payload is mtu-3 bytes.
+    position is 'start'/'middle'/'end'; a payload that fits gives just [('start', payload)].
+    Map each position to the captured cmdType integer before calling build_frame()."""
+    room = mtu - 3 - layout.size
+    if room <= 0:
+        raise ValueError("mtu too small for header")
+    chunks = [payload[i:i + room] for i in range(0, len(payload), room)] or [b""]
+    if len(chunks) == 1:
+        return [("start", chunks[0])]
+    return [("start", chunks[0])] + [("middle", c) for c in chunks[1:-1]] + [("end", chunks[-1])]
+
+
 def build_frame(layout, cmd_id, cmd_type, payload=b"", version=0):
     """Header (per --layout, from a capture) + protobuf payload."""
     if layout is None:
@@ -471,6 +492,8 @@ def selftest():
     fr = build_frame(L, 0x12, 0x01, msg)
     p = parse_frame(L, fr)
     assert p["dataLen_ok"] and p["checksum_ok"] and p["payload"] == msg
+    pieces = fragment(bytes(1200), 516, L)
+    assert [k for k, _ in pieces] == ["start", "middle", "end"] and sum(len(c) for _, c in pieces) == 1200
     print("selftest ok; example (format only, NOT the real layout):", fr.hex(" "))
     print(pb_pretty(msg, "protocol_device_info"))
 
