@@ -162,6 +162,7 @@
   Page({
     ticker: null,
     lastView: null,
+    lastShown: null,
     view: view,
     human: human,
     onLoad: function (o) {
@@ -205,6 +206,19 @@
           }
         }
       }
+      try { this.publishShown(bag); } catch (e4) {}
+    },
+    // Remember the big-number string just handed to setData (null while lbl_big is hidden) so app.js can put it
+    // in its reply as proof of rendering: app.js reads pm.getPageObject().lastShown; the app instance copy
+    // (app.getInstance(), [I] = the App object) is a fallback in case getPageObject() returns a wrapper.
+    publishShown: function (bag) {
+      var s = null, inst = null;
+      try {
+        if (bag && bag.lbl_big && !bag.lbl_big.hide && bag.lbl_big.value !== undefined) { s = String(bag.lbl_big.value); }
+      } catch (e) { s = null; }
+      this.lastShown = s;
+      try { inst = app.getInstance(); } catch (e1) { inst = null; }
+      try { if (inst && typeof inst === 'object') { inst.lastShown = s; } } catch (e2) {}
     },
     onPageTouch: function (e) {
       try {

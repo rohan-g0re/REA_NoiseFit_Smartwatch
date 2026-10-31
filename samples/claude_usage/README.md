@@ -14,8 +14,8 @@ inside try/catch; missing payload fields render as `--`.
 | File | Role |
 |---|---|
 | `app.json` | manifest, same schema as the pulled system apps (`watch-dump/system/apps/*/app.json`): `id, name ("app_name" i18n key), author, vendor, version "v1.0.0", tag, apiLevel {min:"2",target:"2"}, icon` |
-| `app.js` | `App({...})`, first page `pages/main/main`. `onLaunch` subscribes with `require('mobileConnection').subscribeMsg({reciver:'com.claude.usage', callback, fail})` (app.js:82-92); the callback parses the text, keeps only intent 30001 (app.js:50-56), validates (app.js:24-31), drops older `ts` (app.js:61), writes `systemStorage['claude.usage.last'] = JSON.stringify({rx, p})` (app.js:63) and calls `pm.getPageObject().refresh()` (app.js:41-48). `onExit` unsubscribes with the same object (app.js:96-101) |
-| `pages/main/main.js` | `Page({...})`. `view(record, nowMs)` (main.js:87-160) turns the stored record into one `setData` bag keyed by widget id; `refresh()` reads storage and applies it (main.js:190-207). Ticker: `setInterval(refresh, 60000)` in `onShow`, cleared in `onHide`/`onExit` (main.js:171-189). Swipe-right exits like the system apps (`touch.PageTouch*`) |
+| `app.js` | `App({...})`, first page `pages/main/main`. `onLaunch` subscribes with `require('mobileConnection').subscribeMsg({reciver:'com.claude.usage', callback, fail})` (app.js:137-152); the callback parses the text, keeps only intent 30001, validates (app.js:32-38), drops older `ts`, writes `systemStorage['claude.usage.last'] = JSON.stringify({rx, p})` and calls `pm.getPageObject().refresh()` (`handleMessage`, app.js:90-128; `notifyPage`, app.js:51-66). With `taskId != -1` it then replies (see Reply). `onExit` unsubscribes with the same object |
+| `pages/main/main.js` | `Page({...})`. `view(record, nowMs)` (main.js:87-160) turns the stored record into one `setData` bag keyed by widget id; `refresh()` reads storage and applies it, then `publishShown()` records the `lbl_big` string in `this.lastShown` (and on `app.getInstance()`) for the reply (main.js:191-223). Ticker: `setInterval(refresh, 60000)` in `onShow`, cleared in `onHide`/`onExit` (main.js:171-189). Swipe-right exits like the system apps (`touch.PageTouch*`) |
 | `pages/main/main.layout.json` | layout source of `pages/main/main.pld` (built by `scripts/pld_tool.py`): page `main` + 37 sibling widgets at absolute coordinates from design §5.3/§5.4 |
 | `values/strings.json` | `{"app_name": "Claude Usage"}` → `values/strings.bin` |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
@@ -29,6 +29,28 @@ week.{tok,days}, month.tok, model`. (`today.in/out/cache`, `week.sess` and `s` a
 `lbl_header`, `dot_live` (12x12 accent panel), `lbl_big` (80 px), `lbl_caption`, `tile_1..3` (#161616 panels),
 `lbl_t{1,2,3}_label` / `lbl_t{1,2,3}_value`, `bar_0..bar_6` (36 px panels; `bar_6` = today, accent; height is set at
 runtime with `rect:{x,y,width,height}`), `lbl_d0..lbl_d6` (weekday initials), `lbl_footer`, `lbl_wait`, `lbl_wait2`.
+
+## Reply (design §4.4)
+
+When the incoming message has `taskId != -1` (`push_usage_watch.py --want-reply`, which waits 6 s), `handleMessage`
+answers after the payload was persisted and the page's `refresh()` (its `setData`) returned, or right away when no
+page object is reachable. It is the launcher's own reply call (docs/sdk-modules.md §2.4):
+
+```js
+MC.sendMsg({ packageName: 'local.control', sender: 'com.claude.usage',
+             message: { intent: 30001, taskId: <same taskId>,
+                        data: { ok: 1, v: 1, ts: <accepted ts>, rx: <watch secs>, shown: '154M', page: <pm.getPageName()> } },
+             success: function (code) {}, fail: function (e) {}, complete: function () {} });
+```
+
+The SDK `JSON.stringify`s `message`; the firmware wraps it for the phone service `msg_send_ubjson`
+(`content.app = 'local.control'`), and `dfuture_client.py` `_serve_app_msg` resolves the waiter whose taskId matches.
+`shown` is the exact string the page just set on `lbl_big` (`null` if no page is loaded or the big number is hidden);
+`page` is `pm.getPageName()` when it returns a string/number, else `null`. A rejected 30001 message with a taskId gets
+`{ok: 0, v: 1, err: 'invalid payload' | 'older ts' | 'bad data' | 'store failed', rx[, ts]}`. Other intents and
+unparseable text get no reply (there is no taskId to answer). `success(code)` stores 205/204 in the app's `lastReply`.
+[?] whether `sender` is needed or honoured (the launcher omits it; `startLocation` passes its own app id); whether
+`setData` has painted by the time it returns; the format of `pm.getPageName()`.
 
 ## Build
 
@@ -72,7 +94,10 @@ still need an entry (not a file this agent owns).
 * `jerry-snapshot generate --strict` compiles `app.js` (2248 B) and `pages/main/main.js` (4976 B) [C].
 * `python -I scripts/pld_tool.py --selftest`: this layout builds (2002 B) and parses back; the tool round-trips all
   89 parseable `.pld` blobs in the watch dump byte-exactly (raw and through the JSON form) [C].
-* `python -I samples/claude_usage/test_harness.py` → **HARNESS PASS, 32 checks**. It runs the real snapshots in the
+* `python -I samples/claude_usage/test_harness.py` → **HARNESS PASS, 42 checks** (10 added for the reply:
+  envelope, ordering after setItem/setData, no page, page wrapper fallback, rejected payloads, other intent,
+  sendMsg throwing; local run: `wsl python3 -I samples/claude_usage/test_harness.py --jerry-bin
+  /home/user/jerry17s/build32/bin`, since the jerry binaries are Linux builds). It runs the real snapshots in the
   vendored `jerry` with stubs for `App/Page/require/pm/app/systemStorage/setInterval` and a pinned clock:
   empty storage → `Waiting for PC` + data widgets hidden + subscription `reciver:'com.claude.usage'`; delivering the
   wire text → storage `claude.usage.last` = `{rx, p}` with `p` identical to the payload, `lbl_big "154M"`, tiles
@@ -104,8 +129,8 @@ still need an entry (not a file this agent owns).
   from it); app.js:43. If it is a different wrapper, the screen still updates on the next 60 s tick/onShow.
 * [?] `systemStorage` survival across reboot is unproven (docs/sdk-modules.md §3.1); the namespace looks global,
   hence the `claude.usage.` prefix.
-* [?] Reply for `taskId != -1` (design §4.4) is not implemented: the watch-side reply target for a PC sender is
-  unknown (`'local.control'` is NoiseFit's).
+* [I] Reply for `taskId != -1` goes to `'local.control'` (the launcher's reply target); the PC answers that service
+  itself, so it should arrive, but it is untested on the watch (see Reply).
 * [?] Icon: shipped icons are PGF (Calculator `images/calculator_l.png` = 100x100 PGF, byte-identical to the file
   the installer put next to `app.prc`). We ship a real PNG (RGBA, 8-bit, the same encoding as the one PNG entry in
   Calculator's prc, hash 0x29ad05c1, 24x18). The launcher loads `<internalUri>/<icon>` (H/listMenu_installedAppList
@@ -119,3 +144,10 @@ still need an entry (not a file this agent owns).
 `python scripts/app_build.py samples/claude_usage` -> `out/com.claude.usage.prc` (same bytes as `out/app.prc`): sha1 `a442c4cc2b2f8cac2fc84a616efe9e88eade60a8`, 11336 B. Not committed (out/ is gitignored). Untested on the watch.
 
 Install (owner, on the laptop, watch connected): `python scripts/dfuture_client.py install <MAC> samples/claude_usage/out/com.claude.usage.prc --ble --i-understand` (add `--launch` once install returns 0). If it returns 2 ("package not valid"), retry with `out/app.prc` (stages `/download/app.prc`); see docs/install-container.md.
+
+## Built artifact (reply version, 2026-10-31)
+
+`python -I scripts/app_build.py samples/claude_usage --jerry-snapshot <jerry17_build/jerry-snapshot.cmd>` ->
+`out/com.claude.usage.prc` (= `out/app.prc`): sha1 `f1f581740d477f92839c34d3b3cb666928529809`, 12576 B; snapshots
+JRRY v17 flags 0x100 (`app.js` 3234 B, `pages/main/main.js` 5220 B); `prc_tool list`: names known 7/7 in all 3
+locales. Not yet installed on the watch.

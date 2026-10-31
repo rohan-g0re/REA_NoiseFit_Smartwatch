@@ -7,7 +7,8 @@ systemStorage, setInterval/clearInterval, console) and pins the clock (Date with
 `now`).  Page({...}) gets a setData that prints its argument; systemStorage is an in-memory map seeded per
 scenario and printed at the end; require('mobileConnection').subscribeMsg records the subscription so the driver
 can deliver the wire text the PC sends ({"intent": 30001, "data": <payload>, "taskId": -1}, json.dumps default
-separators, scripts/push_usage_watch.py:73-75).
+separators, scripts/push_usage_watch.py:73-75); sendMsg prints its options object (the taskId reply) and answers
+success(205).
 
     python -I samples/claude_usage/test_harness.py [--jerry-bin DIR] [-v]
 Exit 0 = all checks pass, 1 = a check failed, 2 = jerry binaries missing.
@@ -53,7 +54,8 @@ function clearTimeout(id) { clearInterval(id); }
 var MODS = {
   mobileConnection: {
     subscribeMsg: function (s) { SUB = s; OUT('SUBSCRIBE', s.reciver); },
-    unsubscribeMsg: function (s) { OUT('UNSUBSCRIBE', s === SUB); SUB = null; }
+    unsubscribeMsg: function (s) { OUT('UNSUBSCRIBE', s === SUB); SUB = null; },
+    sendMsg: function (s) { OUT('SENDMSG', s); if (typeof s.success === 'function') { s.success(205); } }
   },
   touch: { PageTouchInit: function () {}, PageTouchUninit: function () {}, PageTouchEvent: function () {} },
   transitions: { applist2App: function () {}, appOrPageEnterAnim: function () {} }
@@ -61,8 +63,8 @@ var MODS = {
 function require(n) { if (!MODS.hasOwnProperty(n)) { throw new Error('no module ' + n); } return MODS[n]; }
 function App(o) { A = o; OUT('APP', o.page); }
 function Page(o) { P = o; o.setData = function (d) { OUT('SETDATA', d); }; }
-var pm = { getPageObject: function () { return P; } };
-var app = { exit: function () { OUT('EXIT', 1); } };
+var pm = { getPageObject: function () { return P; }, getPageName: function () { return 'pages/main/main'; } };
+var app = { exit: function () { OUT('EXIT', 1); }, getInstance: function () { return A; } };
 function deliver(text) { if (SUB) { SUB.callback(text); } else { OUT('NOSUB', 1); } }
 function tick() { var k; for (k in TIMERS) { if (TIMERS.hasOwnProperty(k)) { TIMERS[k](); } } }
 """
@@ -211,7 +213,54 @@ def main(argv):
     h.check("msg: bar_3 rect", sd["bar_3"]["rect"] == {"x": 187, "y": 340, "width": 36, "height": 70})
     h.check("msg: onHide clears ticker, onExit unsubscribes same object",
             final(ev, "CLEARINTERVAL") is not None and final(ev, "UNSUBSCRIBE") is True)
+    h.check("msg: taskId -1 -> no reply (sendMsg not called)", not [1 for t, _ in ev if t == "SENDMSG"])
     good_store = st
+
+    # 2a. reply when taskId != -1 (docs/claude-app-design.md 4.4): after persist + page setData, same taskId
+    def replies(ev):
+        return [v for t, v in ev if t == "SENDMSG"]
+    rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire(PAYLOAD, task_id=7)), label="reply")
+    rs = replies(ev)
+    want_r = {"packageName": "local.control", "sender": "com.claude.usage",
+              "message": {"intent": 30001, "data": {"ok": 1, "v": 1, "ts": PAYLOAD["ts"], "rx": NOW, "shown": "154M",
+                                                    "page": "pages/main/main"}, "taskId": 7}}
+    h.check("reply: one sendMsg to local.control {ok,v,ts,rx,shown:'154M',page}, taskId 7",
+            len(rs) == 1 and rs[0] == want_r, "" if rs == [want_r] else q(rs))
+    tags = [t for t, _ in ev]
+    i_set = max(i for i, t in enumerate(tags) if t == "SETITEM")
+    i_sd = max(i for i, t in enumerate(tags) if t == "SETDATA")
+    i_msg = tags.index("SENDMSG") if "SENDMSG" in tags else -1
+    h.check("reply: fires after setItem and after the page's setData", i_msg > i_set and i_msg > i_sd)
+    h.check("reply: shown == lbl_big actually set", rs and rs[0]["message"]["data"]["shown"]
+            == last_setdata(ev)["lbl_big"].get("value"))
+    rc, ev = h.run(cu, "A.onLaunch({}); P = null;\ndeliver(%s);\n" % q(wire(PAYLOAD, task_id=8)), label="nopage")
+    rs = replies(ev)
+    h.check("reply without a page: persisted, shown null",
+            len(rs) == 1 and rs[0]["message"]["data"].get("ok") == 1 and rs[0]["message"]["data"]["shown"] is None
+            and rs[0]["message"]["taskId"] == 8 and KEY in (final(ev, "STORE") or {}))
+    rc, ev = h.run(cu, lifecycle + "var PO = P; pm.getPageObject = function () { return { refresh: function () "
+                   "{ PO.refresh(); } }; };\ndeliver(%s);\n" % q(wire(PAYLOAD, task_id=9)), label="wrapper")
+    rs = replies(ev)
+    h.check("reply via page wrapper: shown from app.getInstance().lastShown",
+            len(rs) == 1 and rs[0]["message"]["data"]["shown"] == "154M")
+    rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire(dict(PAYLOAD, ts=NOW - 9999), task_id=10)),
+                   store=stored(PAYLOAD), label="rejreply")
+    rs = replies(ev)
+    h.check("rejected (older ts) with taskId: reply {ok:0, err:'older ts'}, storage unchanged",
+            len(rs) == 1 and rs[0]["message"] == {"intent": 30001, "taskId": 10, "data":
+                                                  {"ok": 0, "v": 1, "err": "older ts", "rx": NOW, "ts": NOW - 9999}}
+            and final(ev, "STORE") == stored(PAYLOAD), q(rs))
+    rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire({"v": 1}, task_id=11)), label="rejinv")
+    rs = replies(ev)
+    h.check("rejected (invalid payload) with taskId: ok 0, err 'invalid payload'",
+            len(rs) == 1 and rs[0]["message"]["data"].get("err") == "invalid payload"
+            and rs[0]["message"]["taskId"] == 11)
+    rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire(PAYLOAD, intent=20300, task_id=12)), label="othint")
+    h.check("other intent with taskId: no reply", not replies(ev))
+    rc, ev = h.run(cu, lifecycle + "MODS.mobileConnection.sendMsg = function () { throw new Error('x'); };\n"
+                   "deliver(%s);\nOUT('RESULT', A.lastResult);\n" % q(wire(PAYLOAD, task_id=13)), label="throw")
+    h.check("sendMsg throwing: no exception, payload still stored, result 'ok'",
+            rc == 0 and final(ev, "RESULT") == "ok" and KEY in (final(ev, "STORE") or {}))
 
     # 2b. a payload produced by the real PC code (scripts/usage_payload.py build_payload on a fake aggregate)
     up = load_usage_payload()
