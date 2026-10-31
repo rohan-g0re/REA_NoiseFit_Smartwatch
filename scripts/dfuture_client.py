@@ -363,6 +363,7 @@ def ubjson_loadb(b: bytes):
 # NoiseFit message text: {"intent": N, "data": {...}, "taskId": T}  (T 1..65535 when a reply is wanted, -1 otherwise)
 # --------------------------------------------------------------------------------------------------------------------
 APP_SEND_MSG_SUCCESS = 205
+APP_SEND_MSG_FAILED = 204
 APP_LAUNCHER = "launcher"
 APP_SETTINGS = "com.realthread.Settings"
 INTENT_SETTING_BATTERY = 20300
@@ -458,7 +459,9 @@ class Session:
             chunk_ = c["msg"]
             st["buf"] += chunk_ if isinstance(chunk_, (bytes, bytearray)) else str(chunk_).encode()
             if c["index"] < c["total"]:
-                return bytes([APP_SEND_MSG_SUCCESS])
+                # The shipped phone server (boot/service.py msg_send_ubjson) falls through to gen_result(204) for an
+                # intermediate chunk; mirror it byte for byte.
+                return bytes([APP_SEND_MSG_FAILED])
             data, st["buf"] = st["buf"], b""
             try:
                 msg = ubjson_loadb(data) if name == "msg_send_ubjson" else data.decode()
