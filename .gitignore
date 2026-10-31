@@ -30,3 +30,5 @@ samples/claude_app/out/
 
 # raw files pulled off the watch (vendor bundles) -> branch watch-dump only
 watch-dump/
+samples/claude_usage/out/
+samples/hello_js/out/
