@@ -363,6 +363,7 @@ modules/lockscreenmanager.js
 modules/menuManagement.js
 modules/notification.js
 modules/offScreenOrNormallyOn.js
+modules/privatetoptitle.js
 modules/resultOperation.js
 modules/rtc.js
 modules/secondScreen.js
@@ -492,6 +493,7 @@ panels/shortcut_panel.pld
 panels/shortcutimg.pld
 panels/switchItem.pld
 panels/title.pld
+panels/titleItem.pld
 panels/titlePanel.pld
 panels/widgetItempanel.pld
 panels/widgetMgmtItem.pld
@@ -626,7 +628,7 @@ def cmd_list(path):
             nm = name_for(e["hash"], extra)
             known += nm is not None
             print("  %08x off=%9d size=%8d field4=%#7x %-15s %s" % (
-                e["hash"], e["off"], e["size"], e["field4"], magic_type(data[e["off"]:e["off"] + 16]),
+                e["hash"], e["off"], e["size"], e["field4"], magic_type(data[e["off"]:e["off"] + e["size"]]),
                 nm or "?"))
         print("  names known: %d/%d" % (known, len(L["entries"])))
 
@@ -673,7 +675,7 @@ def unpack(path, outdir):
         with open(fp, "wb") as f:
             f.write(data[b["off"]:b["off"] + b["size"]])
         mb = {"id": i, "path": rel, "size": b["size"], "offset": b["off"], "hash": "%08x" % h,
-              "name": nm, "type": magic_type(data[b["off"]:b["off"] + 16])}
+              "name": nm, "type": magic_type(data[b["off"]:b["off"] + b["size"]])}
         if pad != b"\0" * _align(pos):
             mb["pad_hex"] = pad.hex()
         manifest_blobs.append(mb)
