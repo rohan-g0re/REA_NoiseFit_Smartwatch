@@ -113,3 +113,9 @@ still need an entry (not a file this agent owns).
   decoded (docs/watch-app-api.md §10).
 * [?] `canAppQuit` and swipe-exit via `touch.PageTouchEvent` are copied from the system apps; unknown for a
   third-party id.
+
+## Built artifact (cloud run 10, 2026-10-31)
+
+`python scripts/app_build.py samples/claude_usage` -> `out/com.claude.usage.prc` (same bytes as `out/app.prc`): sha1 `a442c4cc2b2f8cac2fc84a616efe9e88eade60a8`, 11336 B. Not committed (out/ is gitignored). Untested on the watch.
+
+Install (owner, on the laptop, watch connected): `python scripts/dfuture_client.py install <MAC> samples/claude_usage/out/com.claude.usage.prc --ble --i-understand` (add `--launch` once install returns 0). If it returns 2 ("package not valid"), retry with `out/app.prc` (stages `/download/app.prc`); see docs/install-container.md.

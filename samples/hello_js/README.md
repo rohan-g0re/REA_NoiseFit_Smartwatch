@@ -38,3 +38,9 @@ ES5.1 only; no SDK modules are needed other than `touch`/`transitions` for swipe
   entry for `/system/fonts/defaultFont` in `fonts.xml` renders (every shipped label uses defaultFont, and no
   shipped fonts.xml declares it).
 * [I] Page root id `main` need not equal the page name (Calculator root is `main` for page `mainWindow`).
+
+## Built artifact (cloud run 10, 2026-10-31)
+
+`python scripts/app_build.py samples/hello_js` -> `out/com.claude.hello.prc` (same bytes as `out/app.prc`): sha1 `4406a36cb89077aac0ae5bdb6c6059a018a9cf68`, 3196 B. Not committed (out/ is gitignored). Untested on the watch.
+
+Install (owner, on the laptop, watch connected): `python scripts/dfuture_client.py install <MAC> samples/hello_js/out/com.claude.hello.prc --ble --i-understand` (add `--launch` once install returns 0). If it returns 2 ("package not valid"), retry with `out/app.prc` (stages `/download/app.prc`); see docs/install-container.md.
