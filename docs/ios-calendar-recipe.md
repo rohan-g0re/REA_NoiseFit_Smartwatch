@@ -38,3 +38,16 @@ the old entries and don't pile up.
 Notifications (docs/ios-shortcut-recipe.md) are the **instant** channel. They arrive when the Shortcut
 runs, but they disappear once you dismiss them. The calendar is the **persistent** channel: it's always
 there to check on the watch, and it keeps a short history, but it lags behind.
+
+## How the sync actually works (from Creek's iOS SDK docs, `ios/system-schedule.md`)
+
+- The SDK call is `calendarConfig(timerMinute:systemCalendarName:isSupport:)`: it reads ONE phone calendar whose
+  **name** the app chooses (the Creek demo uses "CREEK"), every `timerMinute` minutes, and writes the events to the
+  watch (`protocol_calendar_operate`, `calendar_item` with title/content). The watch must report
+  `protocol_function_table.calendar` (field 51) as supported; `schedule_remind` (field 9) is the reminder capability.
+- NoiseFit's Android code never calls `calendarConfig`; whether NoiseFit **iOS** does is unknown. Check: iOS Settings →
+  NoiseFit → is **Calendars** listed as a permission? and NoiseFit → device settings → any Calendar/Schedule toggle?
+  If NoiseFit names the calendar it reads, rename the subscribed calendar to that name (Calendar app → Calendars →
+  (i) next to "Claude usage" → name).
+- If NoiseFit iOS has no calendar sync at all, this channel is dead on stock NoiseFit; the notification channel still
+  works and the watch keeps recent notifications in its message list.
