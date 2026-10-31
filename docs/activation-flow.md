@@ -94,7 +94,7 @@ transport/link-up details are in `proto:§5` (BLE: service `0x0800`, write `0x08
 ### Client
 
 ```
-python scripts/dfuture_client.py --ble AA:BB:CC:DD:EE:FF activate --i-understand
+python scripts/dfuture_client.py --ble activate AA:BB:CC:DD:EE:FF --i-understand
 ```
 
 `activate [UUID]` (gated behind `--i-understand`) runs steps 1→4: link-up, then intent 20700 with `UUID` (default a
@@ -130,7 +130,7 @@ a SystemStorage key is **decided in the compiled launcher `.prc`** and is **[?]*
 ### 4.3 The one-command bypass
 ```
 # once the gate field is known (see §4.4), e.g. a SystemStorage boolean:
-python scripts/dfuture_client.py --ble AA:BB:CC:DD:EE:FF activate --local \
+python scripts/dfuture_client.py --ble activate AA:BB:CC:DD:EE:FF --local \
     --store systemstorage --field activated=1 --i-understand
 ```
 `activate --local` (gated) writes **only** the `--field KEY=VALUE` pairs you give, via `--store`
@@ -168,3 +168,155 @@ the correct field is not knowable from the APK.
 
 Bottom line: **the whole bypass is purely on-device.** The only unknown is the exact persisted field, which the owner
 resolves live with `pull` — not a cloud dependency.
+
+---
+
+## Run 10 addendum: the real Add-Device gate flag
+
+The launcher bundle was pulled off the watch, unpacked by name hash, and disassembled. This addendum replaces the
+**[?]** in §0.1 and §4.1 with the actual check. The earlier sections are left as written.
+
+**Refs.** `snap:<hash>` = a launcher `app.prc` entry (identical bytes in the default, en-US and th-TH tables). Names
+were recovered with BKDR-131 and re-hashed this run: `0a2e9022`=`app.js`,
+`eefd377b`=`pages/startUpAnima/startUpAnima.js`, `9ed221cf`=`pages/scanCode/scanCode.js` (the QR / "Add Device"
+page), `c93e6da9`=`pages/lngChoose/lngChoose.js`, `9c1ba413`=`pages/mainWindow/mainWindow.js` [C]. `@N` = the
+bytecode offset inside the named function. Disassembly was done by a small JerryScript v17 disassembler written
+against vendored `byte-code.h` / `jerry-snapshot.c` (d08b46d1). It decodes every launcher snapshot with no unknown
+opcodes [C].
+
+### A. What the launcher actually checks [C]
+
+`app.js` `onLaunch` (snap:0a2e9022, the function at 0x5f0):
+1. `config.isUsingGuide = systemStorage.getItem("system.is_using_guide")` (@164). If the value `== undefined`, the
+   code writes back `1`: `config.isUsingGuide = 1; systemStorage.setItem("system.is_using_guide", 1)` (@172-198).
+   The default `data.config.isUsingGuide` is 1. The code only rewrites the key when it is absent, never when it is 0.
+2. `isMatched = env.getSync("system_matched_phone")` (@199). If the value is null, undefined or false, the code sets
+   `isMatched = 0` and sends emq `{hub:"env",channel:0,data:{key:"system_matched_phone",value:"0"}}` (@220-269).
+   Then `isMatched = Number(isMatched)`.
+3. A "rongcuoflag" (容错, fault-tolerance) path: if `Number(systemStorage.getItem("system_matched_phone")||0) == 1`,
+   the code sets `isMatched = 1`, resets SystemStorage `system_matched_phone` to 0, and sends env
+   `system_matched_phone="1"` (@281-339).
+4. `if (!config.isUsingGuide) isMatched = 1` (@353-366). At @591, `!isUsingGuide || !isUsingPowerOnAnim` sets the
+   first page to `pages/mainWindow/mainWindow` (or `appList`), which skips the start-up animation and the guide.
+
+`startUpAnima.animaEvent("end")` (snap:eefd377b, the function at 0x538) decides between the watchface and the
+pairing flow:
+- `config.isUsingGuide < 1` → `redirectTo mainWindow` (or `appList`) (@150-203).
+- otherwise, if `isMatched > 0` → mainWindow, or `wearinghandopen` on the first wear (`openwearflag`) (@206-309).
+- otherwise, if `Number(env.getSync("system_matched_phone")) == 1` → mainWindow (@321-342).
+- otherwise, if `systemStorage.getItem("system_new_phone") == 0` and `health mobile.connect == "connect"`, the code
+  sets env `system_matched_phone=1` and goes to mainWindow (@344-407).
+- otherwise, if `system_new_phone == 0` → **`pages/scanCode/scanCode`** (the Add-Device QR screen) (@409-433).
+  Any other value → `pages/lngChoose/lngChoose`, which then goes to scanCode unless `appData.isMatched > 0`
+  (snap:c93e6da9, the function at 0x9d0).
+
+What a real bind does (snap:9ed221cf `monitorPair`, the function at 0x780): scanCode subscribes to emq
+`{hub:"system",channel:10}`. When `data === 1` it sets `appData.isMatched = 1`, sends env
+`{key:"system_matched_phone",value:"1"}`, sets `systemStorage.setItem("system_new_phone", 1)`, and leaves scanCode.
+mainWindow `onLoad` also sets `system_new_phone=1` (snap:9c1ba413 @73-80). `activation_time` is never read by any
+launcher snapshot (grep over all 59 disassemblies) [C]. This matches the live finding that it is not the gate.
+
+**So the persistent gate is `env system_matched_phone == 1`. The master switch above it is SystemStorage
+`system.is_using_guide`: 0 disables the whole guide/pairing flow.** [C]
+
+### B. Why `activate` cleared the screen but may not survive a reboot [I]
+
+The 20700 ACCOUNT_SET_ID handler presumably makes native code emit `system` hub ch 10 `data:1`. That would fire the
+scanCode callback, which sets **env** `system_matched_phone=1` and SystemStorage `system_new_phone=1`. The 20700
+reply `{state:2}` and the drop to the launcher match this [I]. Whether native code persists the env store is
+**[?]**. `init.sh` re-runs `env set …` for its constants on every boot, which suggests env may be rebuilt at boot,
+and the phone has no `svc_env_set` (§4.2). If env is volatile, step 2 above reads null at the next boot, then
+`system_new_phone==1` leads to lngChoose and then to scanCode: the screen comes back.
+
+### C. Live stores cross-checked
+
+- `data/storage/settings/dcm.fdb.0` is a FlashDB KV sector (`FDB0` header, `KV00` records, status 0x3F=valid /
+  0x0F=deleted, UBJSON values). Its valid keys are `brightness_mode, off_screen_time, off_screen_display,
+  vibration, wear_hand, anim_main_menu, anim_app_trans, anim_widget_trans, language(en-US), time_format(24), volume,
+  power_save_mode, crown_feedback, touch_feedback, touch_feedback_type, silent_mode, system_time, @settings_init(T),
+  dnd_mode, message_prompt, off_screen_mode, brightness(50), raise_to_wake` [C]. **None of them is a bind or guide
+  flag**, so `--store settings` (the CLI default) cannot clear the gate [C].
+- The gate keys belong to the JS `systemStorage` module (`system/lib/js/systemStorage.js` wraps a native
+  `systemStorage.getItem/setItem`) and to `env`. `svc_systemstorage_set` writes the same store: `languageCurrent`
+  is written by the launcher through `systemStorage.setItem` (snap:c93e6da9) and is also a known phone-side
+  SystemStorage key (`docs/dfuture-protocol.md:566-568`) [I, strong]. That store lives under
+  `/data/storage/SystemStorage` (8 FlashDB pages, PROGRESS.md), which was not pulled [?].
+
+### D. The one-liner (persists across reboots) [C syntax / I effect]
+
+```
+python scripts/dfuture_client.py --ble activate AA:BB:CC:DD:EE:FF --local --store systemstorage \
+    --field system.is_using_guide=0 --field system_matched_phone=1 --field system_new_phone=1 --i-understand
+```
+
+- `system.is_using_guide=0` is the persistent lever. It sits in flash-backed SystemStorage, `app.js` rewrites it
+  only when it is undefined, and it routes every boot straight to mainWindow with `isMatched=1`. It does not depend
+  on env.
+- `system_matched_phone=1` is a one-shot. At the next boot it triggers the rongcuoflag path, which sets env
+  `system_matched_phone=1` (the flag a real bind sets) and resets the SystemStorage copy to 0.
+  `system_new_phone=1` matches what a real bind leaves. The CLI turns each value into an int.
+- To undo: `--field system.is_using_guide=1`, or run `svc_systemstorage` removeItem (no CLI verb for that).
+- To verify, read the values back first (read-only): `python scripts/dfuture_client.py --ble env
+  AA:BB:CC:DD:EE:FF system_matched_phone`, and with `call … svc_systemstorage_get
+  '{"keys":["system.is_using_guide","system_new_phone","system_matched_phone"]}' --i-understand`. Then
+  power-cycle the watch.
+- Side effect [?]: other built-in apps outside the launcher bundle may read `system.is_using_guide`. None in the
+  launcher bundle does.
+- **CLI note:** `--ble` is a flag (`store_true`) and the address is the positional after the command, so the
+  `--ble B0:38:… activate` form in §3/§4.3 does not parse. Use `--ble activate AA:BB:CC:DD:EE:FF …` as above
+  (`cli:` argparse in `main()`). The CLI can already write every needed key. No code change is required.
+
+### Appendix: concurrent literal-table-only pass (kept for the record; superseded by the bytecode trace above where they disagree, e.g. the role of `system.is_using_guide`)
+
+Source: the launcher `app.prc` unpacked in cloud run 10 (`SCRATCH/unpacked/launcher/default/`, file names from the
+BKDR name hash; offsets below are byte offsets inside each unpacked JRRY blob). Evidence here is the **snapshot
+literal tables** (identifier/string pools) plus page names. Bytecode control flow was **not** reconstructed, so
+"which value means matched" stays open. Tags as above; `L:` = unpacked launcher blob.
+
+#### A. Which page is the Add-Device screen
+- `L:pages__scanCode__scanCode.js` is the "Scan the QR code" page. Its literals include `system.qr_code_info`
+  (@3486), `getBleMacSync`, `https://noise-images.s3.ap-south-1.amazonaws.com/qr_code/download_noisefit.html?type=dfuture`
+  + `&MAC=`, `QRCode1`, `getBleNameSync` (the "ColorFit Pro 6 Max_3300" label), `monitorPair`, `pairState`. Its layout
+  PLB (`L:4588dbf2.plb`) contains `ScanCodeaddDevices` and `QRCode`. [C]
+- Route on boot: `L:pages__startUpAnima__startUpAnima.js` references `pages/lngChoose/lngChoose`,
+  `pages/scanCode/scanCode` (@5272), `pages/mainWindow/mainWindow`, `pages/wearinghandopen/wearinghandopen`;
+  `L:pages__lngChoose__lngChoose.js` references `isMatched` (@6818) and then `pages/scanCode/scanCode` (@6872). [C
+  literals] So the sequence is boot anim → language choose → **scanCode if not matched** → otherwise the main page. [I]
+
+#### B. The flag: `isMatched`, fed from env key `system_matched_phone`
+| Evidence | Tag |
+|---|---|
+| `L:app.js` keeps a global `isMatched` (@18120, in the App data block with `isUsingGuide`, `hasDials`, ...) and reads `system_matched_phone` (@20106) with the log string `[launcher][appjs][env][system_matched_phone]:` (@20128), i.e. the value comes from the **env** store (`require('system.env')` is imported in the same file). | [C literals] |
+| `L:pages__startUpAnima__startUpAnima.js` (@4370 `isMatched`, @4850 `system_matched_phone`), `L:pages__scanCode__scanCode.js` (@4614, @4644) and `L:48ff7bdd.snap` (@1904, @1928) each contain the literal run `hub / channel / ... isMatched / env / key / system_matched_phone / value`: the launcher listens on the system hub, channel `env`, key `system_matched_phone`, and sets `isMatched` from its `value`. | [C literals] / [I shape] |
+| `L:pages__scanCode__scanCode.js` `monitorPair` callback: literals `getPagesName`, `getAppId`, `launcher`, `indexOf`, `isMatched`, `mainWindow`, `scanCode`: when the phone becomes matched while scanCode is up, it leaves to the main page. | [I] |
+| Helper signals, not the gate: dcm `datatype:"mobile.connect"` and the key `system_new_phone` (subscribed in scanCode/lngChoose/startUpAnima/mainWindow). They describe live link state and a new-phone event. | [I] |
+| **Not the gate:** `system.is_using_guide` / `isUsingGuide` (`L:app.js` @20062/@17700) is a systemStorage item for the gesture/button tutorial (`pages/guideMain`: `buttonGuide`, `crownGuide`, `screenGuide`). `activation_time` is not referenced anywhere in the launcher literals. | [C] |
+| **Not in the settings FlashDB:** `watch-dump/data/storage/settings/dcm.fdb.0` decoded (FlashDB `KV00` records, UBJSON big-endian values; dump at `SCRATCH/D/dcm_fdb_records.txt`) holds 23 live keys: `brightness`, `brightness_mode`, `raise_to_wake`, `off_screen_*`, `vibration`, `dnd_mode`, `wear_hand`, `anim_*`, `language`="en-US", `time_format`=24, `message_prompt`, `volume`=62, `power_save_mode`, `crown_feedback`, `touch_feedback*`, `silent_mode`, `system_time`, `@settings_init`=true. None of them is bind/match/activation. | [C] |
+| Which `value` means matched (`1`, `true`, `"1"`, or the phone MAC/id string), and who writes it natively (the BT-bond / phone-match logic in firmware). | [?] |
+
+#### C. Store and persistence
+- Store = **env** (the RT-Thread key/value environment), **not** systemStorage, settings or dcm. [I, high]
+- `watch-dump/system/etc/boot/init.sh` fills env at every boot with msh commands (`env set area_info "qc_china"`,
+  `env set device_model "52001"`, ...), so env can be written from the shell with `env set KEY "VALUE"`. Whether env
+  is flash-backed (survives reboot) or rebuilt each boot is **[?]**. If it is RAM-only, the firmware must re-derive
+  `system_matched_phone` at boot from a native bond/match record, and only a real bind fixes it for good. [I]
+
+#### D. What `dfuture_client.py` can and cannot do
+- `activate --local --store {settings|systemstorage|dcm}` (`cli:set_fields`, `scripts/dfuture_client.py:881-890`)
+  sends `svc_settings_set` / `svc_systemstorage_set` / `svc_dcm_set`. **None of them writes env.** So no
+  `activate --local --field ...` one-liner can set this gate. [C]
+- Missing: an **env writer**. There is no `svc_env_set` (§4.2). The only known route is ffi `msh_exec("env set
+  system_matched_phone <value>\0")` (proto: `urpc/services/shell.py`; docs/dfuture-protocol.md:563, "full control;
+  avoid"). The client does not implement it. Adding it would be a new `--store env` branch that sends that shell line.
+  That is a script change, so it is out of scope for this addendum. [C absence / I remedy]
+- Safe step available today (read-only): capture the real value before and after a NoiseFit bind, or right now:
+  ```
+  python scripts/dfuture_client.py --ble AA:BB:CC:DD:EE:FF env system_matched_phone system_new_phone
+  ```
+  (`env [KEY...]` → `svc_env_get {"keys":[...]}`, `scripts/dfuture_client.py:1153`). [C]
+- Also worth doing: the intent-20700 `activate` (§3). It is still the most likely way for the firmware itself to set
+  `system_matched_phone` in a way that survives reboots. [I]
+
+**Confidence:** gate = `isMatched` ← env `system_matched_phone`: medium-high (literal co-location in 4 independent
+blobs plus the explicit `[env][system_matched_phone]` log tag; no bytecode trace). Matched value and env
+persistence: unknown.

@@ -1,0 +1,13 @@
+{
+  "id": "com.claude.usage",
+  "name": "app_name",
+  "author": "claude",
+  "vendor": "claude",
+  "version": "v1.0.0",
+  "tag": ["Usage"],
+  "apiLevel": {
+    "min": "2",
+    "target": "2"
+  },
+  "icon": "usage_l.png"
+}
