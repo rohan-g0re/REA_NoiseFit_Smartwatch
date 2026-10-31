@@ -1,0 +1,13 @@
+{
+  "id": "com.claude.hello",
+  "name": "app_name",
+  "author": "claude",
+  "vendor": "claude",
+  "version": "v1.0.0",
+  "tag": ["Hello"],
+  "apiLevel": {
+    "min": "2",
+    "target": "2"
+  },
+  "icon": "hello_l.png"
+}

@@ -1,254 +1,408 @@
 #!/usr/bin/env python3
 """app_build.py - build an installable PersimWear (JerryScript) user app for the Noise ColorFit Pro 6 Max.
 
-    python scripts/app_build.py SRC_DIR [--jerry-snapshot PATH] [-o OUT] [--format prc|bin|both|zip]
-    python scripts/app_build.py --selftest            # offline; green even without jerry-snapshot
+    python scripts/app_build.py SRC_DIR [--jerry-snapshot PATH] [-o OUT_DIR|OUT.prc] [--bin] [--no-compile]
+    python scripts/app_build.py --selftest     # offline; green without jerry-snapshot and without a watch dump
 
-Pipeline (docs/app-package.md, docs/prc-format.md):
-  1. every *.js under SRC_DIR (excluding test/, tests/, tools/, out/) is compiled to a JerryScript v17 snapshot with
-     `jerry-snapshot generate -o OUT.snapshot IN.js` (the vendored tools-jerry build) and stored under its relative
-     path, e.g. app.js, pages/main/main.js, modules/x.js -- the same in-.prc names Calculator uses [C].
-  2. app.json is stored verbatim as `app.json`; the icon named by app.json "icon" is stored as `images/<icon>` (the
-     on-watch <icon> beside app.prc is byte-identical to the .prc's images/<icon> for Calculator [C]); every other
-     file (images/, layouts, fonts xml, i18n ...) is stored verbatim under its relative path.
-  3. app.prc = prc_tool.build_prc(files, locales) -- the CR v1 locale container ("default", "en-US", "th-TH").
-  4. install container:
-       prc  (default, H2)  out/<id>.prc = app.prc itself. The launcher's own installer path is literally
-                           /download/simulation/apps/app.prc -> appInstall [C launcher snapshot strings]; the pushed
-                           package is therefore the .prc, from which the firmware extracts app.json + icon.
-       bin  (H1, fallback) out/<id>.bin = a CR v1 container whose entries are app.json, <icon>, app.prc.
-       zip  (legacy)       out/<id>.zip = run-9 ZIP of app.json + app.prc + icon. REJECTED LIVE: user_app_install
-                           returned 2 "package not valid" (2026-10-31). Kept only for reference.
-     `both` = prc + bin.
+Tags: [C] confirmed from bytes/code, [I] inferred, [?] open.
 
-Install (owner, on the real watch; this tool never installs):
-    python scripts/dfuture_client.py --ble <ADDR> install samples/<x>/out/<id>.prc --launch --i-understand
+What the watch installs [C docs/install-container.md 0-1]: the install package IS the app's `app.prc`, a bare CR v1
+container (docs/prc-format.md) with app.json and images/<icon> stored inside it as hashed entries. No ZIP (a ZIP was
+rejected live with user_app_install ret 2 "package not valid", docs/cloud-brief-run10.md:101-113 [C]), no outer
+wrapper. The launcher's own installer hook pushes `/download/simulation/apps/app.prc` to app.appInstall [C launcher
+modules/widgetShowMgmt.js, install-container.md 1.1]; the firmware then deploys app.json (re-printed with 4-space
+indent), app.prc and the icon (byte copy of images/<icon>) into /user/apps/<id>/ [C install-container.md 1.2].
 
-stdlib only. JerryScript is optional only for --selftest (a clearly fake "compiler" stands in when it is missing).
+Outputs (SRC/out/ unless -o):
+    <id>.prc   primary install artifact (rank 1: push as /download/<id>.prc)
+    app.prc    identical bytes, alternate name (rank 2: the launcher hook's literal filename)
+    <id>.bin   only with --bin: rank-3 outer CR v1 of {app.json, <icon>, app.prc} [I unlikely, install-container.md 0]
+    snap/      compiled snapshots cache (same relative paths) + _sources.json; reused when no compiler is found
+
+Source tree -> container entries (layout convention: docs/prc-format.md 9, docs/watch-app-api.md):
+    *.js                      -> compiled with `jerry-snapshot generate --strict -o OUT IN.js`, stored under the
+                                 same path (app.js, pages/<P>/<P>.js, modules/<m>.js, service/<s>.js) [C every
+                                 shipped .js entry is a JRRY v17 snapshot, prc-format.md 7]. A .js that already
+                                 starts with 'JRRY' is taken as a precompiled snapshot (used by the repack proof).
+                                 Each snapshot must be JRRY, version 17, global_flags 0x100 or 0x101 [C
+                                 docs/jerry-toolchain.md 2: the loader rejects anything else].
+    <P>.layout.json           -> <P>.pld via scripts/pld_tool.py build_pld_from_json (PLB\\0 binary) [C format
+                                 watch-app-api.md 5]; a prebuilt .pld is copied as-is.
+    values/strings.json       -> values/strings.bin via prc_tool.build_strings (djb2-xor keyed table) [C
+                                 prc-format.md 8]. Flat {key: text}, or {"default": {...}, "<locale>": {...}}.
+    app.json                  -> parsed, validated and re-serialised in the system apps' in-prc style (2-space
+                                 indent, scalar arrays on one line, trailing newline): byte-identical to the
+                                 Calculator and Timer app.json entries [C selftest]. Required: id, name, version,
+                                 apiLevel {"min": "2", "target": "2"}, icon -> images/<icon> must be present
+                                 [C fields: watch-app-api.md 6; I which are mandatory].
+    images/<icon> missing     -> generated: pld_tool.icon_png(<last dot-part of id>) (agent E's build contract,
+                                 samples/claude_usage/README.md "Build contract"); --no-gen-icon makes it an error.
+    everything else           -> verbatim (images/*.png [PNG accepted as-is: I, Calculator has one PNG entry],
+                                 values/fonts.xml, prebuilt .pld, values/strings.bin).
+    locale overrides          -> '@<loc>/<path>', 'values-<loc>/<file>' or 'locales/<loc>/<path>' stored as that
+                                 locale's own blob (like Calculator's en-US/th-TH values/*) [C prc-format.md 3].
+    skipped                   -> out/ test/ tests/ tools/ dot-dirs, *.md *.py *.sh *.ps1 *.prc *.zip, _manifest.json,
+                                 _index.tsv, README*.
+    Locales: default, en-US, th-TH (outer order of every shipped .prc [C prc-format.md 2]).
+    Packing: prc_tool.build_prc (byte-exact firmware conventions [C prc-format.md 5]); the selftest repacks Calculator
+    from its unpacked files through this module's own packaging path and asserts byte equality.
+
+Validation also requires app.js and the App page target (`page: 'pages/<P>/<P>'` in app.js source, or the
+'pages/...' literal after 'page' in a precompiled app.js) to have both <target>.js and <target>.pld [C Calculator
+app.js literals; I that the loader needs both].
+
+jerry-snapshot lookup: --jerry-snapshot, $JERRY_SNAPSHOT, /home/user/jerry-build/build32/bin/jerry-snapshot, PATH.
+Without one, cached snapshots in OUT/snap (or SRC/out/snap) are used; otherwise the build fails and points at
+scripts/jerry_build.sh.
+
+Install (owner, on the real watch; this tool never installs; argument order per scripts/dfuture_client.py main()):
+    python scripts/dfuture_client.py install <MAC> SRC/out/<id>.prc --ble --launch --i-understand
+dfuture_client prints a "does not start with 'PK'" warning for a .prc (scripts/dfuture_client.py:1702); ignore it.
+
+stdlib only (+ scripts/prc_tool.py, scripts/pld_tool.py).
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
-import io
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
-try:
-    import prc_tool  # worker-a library: bkdr_hash, build_prc, parse_prc
-except ImportError as _e:  # pragma: no cover
-    prc_tool = None
-    _PRC_IMPORT_ERROR = _e
+import prc_tool  # noqa: E402
 
-JERRY_MAGIC = b"JRRY"
-JERRY_SNAPSHOT_VERSION = 17          # watch-dump system/lib/js/*.js and every app .js entry [C]
-EXCLUDE_DIRS = {"out", "test", "tests", "tools", "node_modules", "__pycache__", ".git"}
-EXCLUDE_NAMES = {"app.json"}          # handled explicitly
-EXCLUDE_SUFFIXES = {".md", ".py", ".pyc", ".snapshot", ".zip", ".prc", ".bin", ".sh", ".ps1"}
-FORMATS = ("prc", "bin", "both", "zip")
+try:
+    import pld_tool  # noqa: E402  (agent E: layout JSON -> .pld)
+except Exception as _e:  # pragma: no cover
+    pld_tool = None
+    _PLD_IMPORT_ERROR = _e
+
+LOCALES = ("default", "en-US", "th-TH")
+JERRY_VERSION = 17
+JERRY_FLAGS = (0x100, 0x101)
+DEFAULT_JERRY = "/home/user/jerry-build/build32/bin/jerry-snapshot"
+EXCLUDE_DIRS = {"out", "test", "tests", "tools", "node_modules", "__pycache__"}
+EXCLUDE_SUFFIXES = {".md", ".py", ".pyc", ".sh", ".ps1", ".prc", ".zip", ".snapshot", ".snap"}
+EXCLUDE_NAMES = {"_manifest.json", "_index.tsv"}
+LAYOUT_SUFFIX = ".layout.json"
 
 
 class BuildError(Exception):
     pass
 
 
-# --------------------------------------------------------------------------------------------------- jerry compile
-def find_jerry_snapshot(explicit: str | None = None) -> str | None:
-    """--jerry-snapshot PATH > $JERRY_SNAPSHOT > `jerry-snapshot` on PATH > tools/jerry-build/bin/jerry-snapshot."""
-    cands = [explicit, os.environ.get("JERRY_SNAPSHOT"), shutil.which("jerry-snapshot"),
-             str(REPO / "tools" / "jerry-build" / "bin" / "jerry-snapshot")]
-    for c in cands:
+# ------------------------------------------------------------------------------------------------ jerry-snapshot
+def find_jerry_snapshot(explicit=None):
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        raise BuildError(f"--jerry-snapshot {explicit!r} is not an executable file")
+    for c in (os.environ.get("JERRY_SNAPSHOT"), DEFAULT_JERRY, shutil.which("jerry-snapshot")):
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return c
-    if explicit:
-        raise BuildError(f"--jerry-snapshot {explicit!r} is not an executable file")
     return None
 
 
-def jerry_compiler(binary: str):
-    """Return compile(src_path, js_bytes) -> snapshot bytes using `jerry-snapshot generate -o OUT IN`."""
-    def compile_js(src: Path, _data: bytes) -> bytes:
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "out.snapshot"
-            r = subprocess.run([binary, "generate", "-o", str(out), str(src)],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            if r.returncode != 0 or not out.is_file():
-                raise BuildError(f"jerry-snapshot failed on {src} (rc {r.returncode}):\n{r.stdout.strip()}")
-            snap = out.read_bytes()
-        check_snapshot(snap, str(src))
-        return snap
-    return compile_js
+def compile_js(binary, src: Path) -> bytes:
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "out.snap"
+        r = subprocess.run([binary, "generate", "--strict", "-o", str(out), str(src)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if r.returncode != 0 or not out.is_file():
+            raise BuildError(f"jerry-snapshot failed on {src} (rc {r.returncode}):\n{r.stdout.strip()}")
+        return out.read_bytes()
 
 
-def check_snapshot(snap: bytes, what: str) -> None:
-    if len(snap) < 8 or snap[:4] != JERRY_MAGIC:
-        raise BuildError(f"{what}: compiler output is not a JerryScript snapshot (no 'JRRY' magic)")
-    ver = struct.unpack_from("<I", snap, 4)[0]
-    if ver != JERRY_SNAPSHOT_VERSION:
-        raise BuildError(f"{what}: snapshot version {ver} != {JERRY_SNAPSHOT_VERSION} (the watch's JerryScript); "
-                         f"use the vendored tools-jerry build")
-
-
-def _fake_compiler(_src: Path, data: bytes) -> bytes:
-    """SELFTEST ONLY: a header-shaped placeholder, never a runnable snapshot."""
-    return JERRY_MAGIC + struct.pack("<I", JERRY_SNAPSHOT_VERSION) + b"FAKE" + hashlib.sha1(data).digest()
-
-
-# --------------------------------------------------------------------------------------------------- gather
-def _icon_name(manifest: dict) -> str:
-    if manifest.get("icon"):
-        return str(manifest["icon"])
-    stem = str(manifest["id"]).split(".")[-1].lower() or "app"
-    return f"{stem}_l.png"
-
-
-def gather(src: Path, compile_js) -> dict:
-    """Walk SRC and return {"manifest", "app_json", "icon_name", "icon", "files" {name: bytes}, "js": [names]}."""
-    src = Path(src)
-    appj = src / "app.json"
-    if not appj.is_file():
-        raise BuildError(f"{src}: missing app.json")
-    app_json = appj.read_bytes()
+def check_snapshot(snap: bytes, what: str) -> dict:
     try:
-        manifest = json.loads(app_json.decode("utf-8"))
+        s = prc_tool.snapinfo(snap)
     except Exception as e:
-        raise BuildError(f"{appj}: invalid JSON: {e}") from e
-    for key in ("id", "name", "version", "apiLevel"):
-        if key not in manifest:
-            raise BuildError(f"{appj}: missing {key!r} (Calculator's app.json has id/name/author/vendor/version/tag/"
-                             f"apiLevel/icon)")
-    files: dict[str, bytes] = {"app.json": app_json}
-    js: list[str] = []
+        raise BuildError(f"{what}: not a JerryScript snapshot ({e})") from e
+    if s["version"] != JERRY_VERSION:
+        raise BuildError(f"{what}: snapshot version {s['version']} != {JERRY_VERSION} (the watch's JerryScript)")
+    if s["global_flags"] not in JERRY_FLAGS:
+        raise BuildError(f"{what}: snapshot global_flags {s['global_flags']:#x} not in 0x100/0x101 (needs the "
+                         f"32-bit-cpointer build from scripts/jerry_build.sh; docs/jerry-toolchain.md 2)")
+    return s
+
+
+# ------------------------------------------------------------------------------------------------ app.json
+def format_app_json(obj) -> bytes:
+    """The in-prc app.json style of the system apps (byte-identical for Calculator and Timer [C selftest])."""
+    def fmt(v, ind):
+        pad = " " * ind
+        if isinstance(v, dict):
+            if not v:
+                return "{}"
+            return "{\n" + ",\n".join(f"{pad}  {json.dumps(k, ensure_ascii=False)}: {fmt(x, ind + 2)}"
+                                      for k, x in v.items()) + f"\n{pad}}}"
+        if isinstance(v, list):
+            if all(not isinstance(x, (dict, list)) for x in v):
+                return "[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in v) + "]"
+            return "[\n" + ",\n".join(f"{pad}  {fmt(x, ind + 2)}" for x in v) + f"\n{pad}]"
+        return json.dumps(v, ensure_ascii=False)
+    return (fmt(obj, 0) + "\n").encode("utf-8")
+
+
+def validate_manifest(m) -> list:
+    errs = []
+    if not isinstance(m, dict):
+        return ["app.json is not an object"]
+    for k in ("id", "name", "version", "apiLevel", "icon"):
+        if k not in m:
+            errs.append(f"app.json: missing {k!r} (system apps have id/name/author/vendor/version/tag/apiLevel/icon)")
+    if "id" in m and not (isinstance(m["id"], str) and re.fullmatch(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+", m["id"])):
+        errs.append(f"app.json: id {m.get('id')!r} must be reverse-DNS like com.claude.usage")
+    al = m.get("apiLevel")
+    if "apiLevel" in m and al != {"min": "2", "target": "2"} and not (
+            isinstance(al, dict) and al.get("min") == "2" and al.get("target") == "2"):
+        errs.append(f"app.json: apiLevel {al!r} != {{'min': '2', 'target': '2'}} (Calculator/Timer)")
+    if "icon" in m and not (isinstance(m["icon"], str) and m["icon"] and "/" not in m["icon"]):
+        errs.append(f"app.json: icon {m.get('icon')!r} must be a bare file name (resolved as images/<icon>)")
+    return errs
+
+
+# ------------------------------------------------------------------------------------------------ source walk
+def _locale_split(rel: str):
+    """-> (locale, path). '@en-US/x', 'values-en-US/x' (-> values/x), 'locales/en-US/x'."""
+    parts = rel.split("/")
+    if parts[0].startswith("@") and len(parts) > 1:
+        return parts[0][1:], "/".join(parts[1:])
+    if parts[0] == "locales" and len(parts) > 2:
+        return parts[1], "/".join(parts[2:])
+    mo = re.fullmatch(r"values-([A-Za-z]{2}(?:-[A-Za-z0-9]+)?)", parts[0])
+    if mo and len(parts) > 1:
+        return mo.group(1), "values/" + "/".join(parts[1:])
+    return "default", rel
+
+
+def _strings_maps(doc, where):
+    if not isinstance(doc, dict):
+        raise BuildError(f"{where}: strings JSON must be an object")
+    if doc and all(isinstance(v, dict) for v in doc.values()):
+        return doc                                   # {"default": {...}, "en-US": {...}}
+    if not all(isinstance(v, str) for v in doc.values()):
+        raise BuildError(f"{where}: strings JSON values must all be strings (or all locale objects)")
+    return {"default": doc}
+
+
+def collect(src: Path, out_dir: Path, binary=None, gen_icon=True):
+    """Walk SRC -> (manifest dict, {locale: {path: bytes}}, notes). Compiles .js (or reuses cached snapshots)."""
+    src = Path(src)
+    if not (src / "app.json").is_file():
+        raise BuildError(f"{src}: missing app.json")
+    try:
+        manifest = json.loads((src / "app.json").read_text("utf-8"))
+    except Exception as e:
+        raise BuildError(f"{src / 'app.json'}: invalid JSON: {e}") from e
+    tree = {loc: {} for loc in LOCALES}
+    origin = {}
+    notes = {"compiled": [], "cached": [], "precompiled": [], "layouts": [], "strings": [], "icon": None}
+    snap_dirs = [out_dir / "snap", src / "out" / "snap"]
+    srcmap = {}
+    for d in snap_dirs:
+        try:
+            srcmap.update(json.loads((d / "_sources.json").read_text()))
+        except Exception:
+            pass
+    new_srcmap = {}
+
+    def put(loc, path, data, fp):
+        if loc not in tree:
+            raise BuildError(f"{fp}: locale {loc!r} not in {LOCALES}")
+        if path in tree[loc]:
+            raise BuildError(f"{fp}: {loc}/{path} also produced by {origin[(loc, path)]}")
+        tree[loc][path] = data
+        origin[(loc, path)] = fp
+
     for p in sorted(src.rglob("*")):
         rel = p.relative_to(src)
-        if not p.is_file() or any(part in EXCLUDE_DIRS or part.startswith(".") for part in rel.parts):
+        if not p.is_file() or any(x in EXCLUDE_DIRS or x.startswith(".") for x in rel.parts[:-1]):
             continue
         name = rel.as_posix()
-        if name in EXCLUDE_NAMES or p.suffix.lower() in EXCLUDE_SUFFIXES or p.name.lower().startswith("readme"):
+        if (name == "app.json" or p.name in EXCLUDE_NAMES or p.name.startswith(".")
+                or p.suffix.lower() in EXCLUDE_SUFFIXES or p.name.lower().startswith("readme")):
             continue
+        loc, path = _locale_split(name)
         data = p.read_bytes()
-        if p.suffix.lower() == ".js":
-            files[name] = compile_js(p, data)
-            js.append(name)
+        if path.endswith(".js"):
+            if data[:4] == b"JRRY":
+                notes["precompiled"].append(name)
+                snap = data
+            else:
+                sha = hashlib.sha1(data).hexdigest()
+                new_srcmap[name] = sha
+                if binary:
+                    snap = compile_js(binary, p)
+                    notes["compiled"].append(name)
+                    cache = out_dir / "snap" / name
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    cache.write_bytes(snap)
+                else:
+                    cached = next((d / name for d in snap_dirs if (d / name).is_file()), None)
+                    if cached is None:
+                        raise BuildError(f"jerry-snapshot not found and no cached snapshot for {name} in "
+                                         f"{snap_dirs[0]} or {snap_dirs[1]}. Build the compiler with "
+                                         f"scripts/jerry_build.sh (-> {DEFAULT_JERRY}), or pass --jerry-snapshot "
+                                         f"PATH / set $JERRY_SNAPSHOT")
+                    if srcmap.get(name) not in (None, sha):
+                        print(f"# warning: cached snapshot {cached} is STALE (source {name} changed since it was "
+                              f"compiled); rebuild with jerry-snapshot", file=sys.stderr)
+                    snap = cached.read_bytes()
+                    notes["cached"].append(name)
+            check_snapshot(snap, name)
+            put(loc, path, snap, name)
+        elif path.endswith(LAYOUT_SUFFIX):
+            if pld_tool is None:
+                raise BuildError(f"{name}: scripts/pld_tool.py not importable ({_PLD_IMPORT_ERROR})")
+            try:
+                pld = pld_tool.build_pld_from_json(str(p))
+            except Exception as e:
+                raise BuildError(f"{name}: layout build failed: {e}") from e
+            put(loc, path[:-len(LAYOUT_SUFFIX)] + ".pld", pld, name)
+            notes["layouts"].append(name)
+        elif path.endswith("/strings.json") and path.startswith("values/"):
+            try:
+                maps = _strings_maps(json.loads(data.decode("utf-8")), name)
+            except ValueError as e:
+                raise BuildError(f"{name}: invalid JSON: {e}") from e
+            for l2, mp in maps.items():
+                put(loc if l2 == "default" else l2, path[:-5] + ".bin", prc_tool.build_strings(mp), name)
+            notes["strings"].append(name)
         else:
-            files[name] = data
+            put(loc, path, data, name)
+    if binary:
+        d = out_dir / "snap"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "_sources.json").write_text(json.dumps(new_srcmap, indent=1, sort_keys=True) + "\n")
+    icon = manifest.get("icon") if isinstance(manifest, dict) else None
+    if icon and f"images/{icon}" not in tree["default"] and icon in tree["default"]:
+        tree["default"][f"images/{icon}"] = tree["default"].pop(icon)   # icon kept at SRC root
+    if icon and f"images/{icon}" not in tree["default"] and gen_icon and pld_tool is not None:
+        # agent E's build contract (samples/claude_usage/README.md "Build contract"): no images/<icon> in the tree
+        # -> pld_tool.icon_png(<last dot-part of app id>), a 100x100 RGBA PNG ('usage' / 'hello' designs)
+        kind = str(manifest.get("id", "app")).split(".")[-1]
+        tree["default"][f"images/{icon}"] = pld_tool.icon_png(kind)
+        notes["icon"] = f"generated images/{icon} = pld_tool.icon_png({kind!r})"
+    return manifest, tree, notes
+
+
+# ------------------------------------------------------------------------------------------------ validate + pack
+def page_target(files) -> str | None:
+    app = files.get("app.js", b"")
+    if app[:4] == b"JRRY":
+        lits = [x for x in prc_tool.snapinfo(app)["literals"] if isinstance(x, str)]
+        for i, x in enumerate(lits[:-1]):
+            if x == "page" and lits[i + 1].startswith("pages/"):
+                return lits[i + 1]
+        return next((x for x in lits if x.startswith("pages/")), None)
+    mo = re.search(rb"""\bpage\s*:\s*['"]([^'"]+)['"]""", app)
+    return mo.group(1).decode() if mo else None
+
+
+def validate(manifest, tree, src_app_js: bytes | None = None) -> list:
+    errs = validate_manifest(manifest)
+    files = tree["default"]
     if "app.js" not in files:
-        raise BuildError(f"{src}: no app.js (the entry module every app has; Calculator hash 0a2e9022 [C])")
-    icon_name = _icon_name(manifest)
-    icon_key = f"images/{icon_name}"
-    icon = files.get(icon_key)
-    if icon is None and icon_name in files:          # icon kept at SRC root: move it to images/<icon>
-        icon = files.pop(icon_name)
-        files[icon_key] = icon
-    if icon is None:
-        print(f"# warning: icon {icon_key} not found in {src}; installer step 9 (resource deploy) may fail",
-              file=sys.stderr)
-    return {"manifest": manifest, "app_json": app_json, "icon_name": icon_name, "icon": icon,
-            "files": files, "js": js}
-
-
-def split_locales(files: dict[str, bytes]):
-    """Optional per-locale overrides: a file under locales/<locale>/<path> replaces <path> in that locale's table
-    only (Calculator's tables differ only in the strings entry [C]). Returns (common_files, locales|None)."""
-    common, locales = {}, {}
-    for name, data in files.items():
-        parts = name.split("/", 2)
-        if parts[0] == "locales" and len(parts) == 3:
-            locales.setdefault(parts[1], {})[parts[2]] = data
+        errs.append("no app.js (the entry module of every app; Calculator hash 0a2e9022)")
+    else:
+        tgt = page_target({"app.js": src_app_js} if src_app_js else files)
+        if not tgt:
+            errs.append("app.js: cannot find the App page target (page: 'pages/<P>/<P>')")
         else:
-            common[name] = data
-    return common, (locales or None)
+            for ext in (".js", ".pld"):
+                if tgt + ext not in files:
+                    errs.append(f"App page target {tgt!r}: {tgt + ext} missing")
+    icon = manifest.get("icon") if isinstance(manifest, dict) else None
+    if icon and f"images/{icon}" not in files:
+        errs.append(f"app.json icon {icon!r}: images/{icon} not in the tree (the installer copies it out of the prc; "
+                    f"make one with: python -I scripts/pld_tool.py icon usage SRC/images/{icon})")
+    for loc, fs in tree.items():
+        for n, b in fs.items():
+            if n.endswith(".pld") and b[:4] != b"PLB\0":
+                errs.append(f"{loc}/{n}: not a PLB layout (magic {b[:4]!r})")
+            if n.endswith(".js") and b[:4] != b"JRRY":
+                errs.append(f"{loc}/{n}: not a JerryScript snapshot")
+    return errs
 
 
-# --------------------------------------------------------------------------------------------------- containers
-def _need_prc_tool():
-    if prc_tool is None:
-        raise BuildError(f"scripts/prc_tool.py not importable ({_PRC_IMPORT_ERROR})")
-    return prc_tool
+def package(manifest, tree, locales=LOCALES) -> bytes:
+    """The one packing path: app.json re-serialised + prc_tool.build_prc(default files, per-locale overrides)."""
+    files = dict(tree.get(locales[0], {}))
+    files["app.json"] = format_app_json(manifest)
+    per = {loc: dict(fs) for loc, fs in tree.items() if loc != locales[0] and fs}
+    return prc_tool.build_prc(files, locales, per)
 
 
-def make_prc(g: dict) -> bytes:
-    common, locales = split_locales(g["files"])
-    return _need_prc_tool().build_prc(common, locales)
-
-
-def make_bin(g: dict, prc: bytes) -> bytes:
-    """H1: CR v1 container whose entries are the deployed app-dir files (app.json, <icon>, app.prc)."""
-    entries = {"app.json": g["app_json"], "app.prc": prc}
-    if g["icon"] is not None:
-        entries[g["icon_name"]] = g["icon"]
-    return _need_prc_tool().build_prc(entries)
-
-
-def make_zip(g: dict, prc: bytes) -> bytes:
-    """LEGACY (rejected live with code 2): deterministic ZIP of app.json + app.prc + icon."""
-    members = [("app.json", g["app_json"]), ("app.prc", prc)]
-    if g["icon"] is not None:
-        members.append((g["icon_name"], g["icon"]))
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, data in members:
-            zi = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = 0o644 << 16
-            z.writestr(zi, data)
-    return buf.getvalue()
-
-
-def build(src, out=None, fmt: str = "both", compile_js=None, jerry: str | None = None) -> dict:
-    """Build SRC into out/<id>.<ext> for the requested formats. `out` is a directory, or a file path when a single
-    format is requested. Returns a report dict."""
-    if fmt not in FORMATS:
-        raise BuildError(f"--format must be one of {FORMATS}")
-    if compile_js is None:
-        binary = find_jerry_snapshot(jerry)
-        if not binary:
-            raise BuildError("jerry-snapshot not found: pass --jerry-snapshot PATH (build: docs/prc-format.md / "
-                             "tools-jerry README-REA.md) or set $JERRY_SNAPSHOT")
-        compile_js = jerry_compiler(binary)
+def build(src, out=None, jerry=None, want_bin=False, no_compiler=False, gen_icon=True) -> dict:
     src = Path(src)
-    g = gather(src, compile_js)
-    app_id = g["manifest"]["id"]
-    prc = make_prc(g)
-    want = {"both": ["prc", "bin"]}.get(fmt, [fmt])
-    blobs = {"prc": prc}
-    if "bin" in want:
-        blobs["bin"] = make_bin(g, prc)
-    if "zip" in want:
-        blobs["zip"] = make_zip(g, prc)
-    out_dir = src / "out"
     single = None
     if out:
         out = Path(out)
-        if len(want) == 1 and out.suffix:
+        if out.suffix == ".prc":
             single, out_dir = out, out.parent
         else:
             out_dir = out
+    else:
+        out_dir = src / "out"
+    binary = None if no_compiler else find_jerry_snapshot(jerry)
+    manifest, tree, notes = collect(src, out_dir, binary, gen_icon)
+    app_src = (src / "app.js").read_bytes() if (src / "app.js").is_file() else None
+    errs = validate(manifest, tree, app_src if app_src and app_src[:4] != b"JRRY" else None)
+    if errs:
+        raise BuildError("validation failed:\n  - " + "\n  - ".join(errs))
+    prc = package(manifest, tree)
     out_dir.mkdir(parents=True, exist_ok=True)
+    primary = single or out_dir / f"{manifest['id']}.prc"
+    blobs = [(primary, prc)]
+    if primary.name != "app.prc":
+        blobs.append((primary.parent / "app.prc", prc))
+    if want_bin:
+        icon = manifest["icon"]
+        blobs.append((primary.parent / f"{manifest['id']}.bin", prc_tool.build_prc(
+            {"app.json": format_app_json(manifest), icon: tree["default"][f"images/{icon}"], "app.prc": prc})))
     outputs = []
-    for ext in want:
-        path = single or (out_dir / f"{app_id}.{ext}")
-        path.write_bytes(blobs[ext])
-        outputs.append({"format": ext, "path": str(path), "bytes": len(blobs[ext]),
-                        "sha1": hashlib.sha1(blobs[ext]).hexdigest(),
-                        "remote": f"/download/{path.name}"})
-    return {"id": app_id, "version": g["manifest"].get("version"), "js_compiled": g["js"],
-            "prc_entries": sorted(g["files"]), "icon": f"images/{g['icon_name']}" if g["icon"] else None,
-            "app_prc_sha1": hashlib.sha1(prc).hexdigest(), "outputs": outputs}
+    for path, data in blobs:
+        path.write_bytes(data)
+        outputs.append({"path": str(path), "bytes": len(data), "sha1": hashlib.sha1(data).hexdigest()})
+    return {"id": manifest["id"], "version": manifest.get("version"), "compiler": binary,
+            "entries": {loc: sorted(fs) for loc, fs in tree.items() if fs}, "notes": notes, "outputs": outputs}
 
 
-# --------------------------------------------------------------------------------------------------- selftest
-def _tiny_png() -> bytes:
+# ------------------------------------------------------------------------------------------------ selftest
+CALC_PLACEHOLDERS = {   # unknown Calculator names: field4-implied length, same sort slot (SCRATCH/A/verify_build.py)
+    0x29ad05c1: "images/Fill-7xxxxx.png", 0x0615fa71: "images/calculatorz.png",
+    0xb3152d4c: "images/lucency_BG_4x.png", 0x02ccd7f7: "images/lucency_BG_5.png"}
+WATCH_DUMP = Path("/home/user/wd/watch-dump/system/apps")
+
+
+@contextlib.contextmanager
+def _hash_override(fixed):
+    orig = prc_tool.bkdr131
+    prc_tool.bkdr131 = lambda n: fixed.get(n) if n in fixed else orig(n)
+    try:
+        yield
+    finally:
+        prc_tool.bkdr131 = orig
+
+
+def fake_snapshot(flags=0x100, tag=b""):
+    """SELFTEST ONLY: a header-valid v17 snapshot (no literals), never runnable."""
+    body = struct.pack("<I", 24) + tag + b"\0" * ((-len(tag)) % 4)
+    return struct.pack("<4sIIII", b"JRRY", JERRY_VERSION, flags, 20 + len(body), 1) + body
+
+
+def _tiny_png():
     import zlib
 
     def chunk(t, d):
@@ -258,22 +412,10 @@ def _tiny_png() -> bytes:
             chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
-def _entry_names(parsed) -> dict:
-    """Normalise prc_tool.parse_prc output to {locale: {hash:int -> bytes}}."""
-    locs = parsed.get("locales", parsed) if isinstance(parsed, dict) else parsed
-    out = {}
-    items = locs.items() if isinstance(locs, dict) else ((l.get("name"), l) for l in locs)
-    for lname, tab in items:
-        ents = tab.get("entries", tab) if isinstance(tab, dict) else tab
-        m = {}
-        if isinstance(ents, dict):
-            for k, v in ents.items():
-                m[int(k, 16) if isinstance(k, str) else int(k)] = v.get("data") if isinstance(v, dict) else v
-        else:
-            for e in ents:
-                m[int(e["hash"])] = e.get("data")
-        out[str(lname)] = m
-    return out
+def read_prc(data):
+    """{locale: {hash: bytes}} via prc_tool.parse_prc."""
+    info = prc_tool.parse_prc(data)
+    return {L["name"]: {e["hash"]: data[e["off"]:e["off"] + e["size"]] for e in L["entries"]} for L in info["locales"]}
 
 
 def selftest() -> int:
@@ -284,91 +426,142 @@ def selftest() -> int:
         ok &= bool(cond)
         print(f"[{'PASS' if cond else 'FAIL'}] {name}" + (f"  ({detail})" if detail and not cond else ""))
 
-    if prc_tool is None:
-        print(f"[FAIL] scripts/prc_tool.py not importable: {_PRC_IMPORT_ERROR}")
-        return 1
-    H = prc_tool.bkdr_hash
-    check("bkdr_hash('app.json') == 0x8b5c306d (Calculator)", H("app.json") == 0x8b5c306d)
-    check("bkdr_hash('app.js') == 0x0a2e9022 (Calculator)", H("app.js") == 0x0a2e9022)
-    jerry = None
-    try:
-        jerry = find_jerry_snapshot()
-    except BuildError:
-        pass
+    def raises(fn, needle=""):
+        try:
+            fn()
+        except BuildError as e:
+            return needle in str(e)
+        return False
+
+    H = prc_tool.bkdr131
+    check("bkdr131 vectors app.json/app.js", (H("app.json"), H("app.js")) == (0x8b5c306d, 0x0a2e9022))
     try:
         with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "synth"
-            (src / "pages" / "main").mkdir(parents=True)
-            (src / "images").mkdir()
-            (src / "test").mkdir()
-            (src / "tools").mkdir()
-            (src / "locales" / "th-TH").mkdir(parents=True)
-            manifest = {"id": "com.claude.selftest", "name": "app_name", "author": "claude", "vendor": "claude",
-                        "version": "v1.0.0", "tag": ["app"], "apiLevel": {"min": "2", "target": "2"},
-                        "icon": "selftest_l.png"}
-            (src / "app.json").write_text(json.dumps(manifest, indent=2) + "\n")
-            (src / "app.js").write_text("var app = { onLaunch: function () { return 42; } };\n")
-            (src / "pages/main/main.js").write_text("var n = 42;\n")
+            td = Path(td)
+            # ---- 1. synthetic tree, packaging path only (no compiler: cached snapshots in out/snap)
+            src = td / "synth"
+            for d in ("pages/main", "images", "values", "@th-TH/values", "test", "out/snap/pages/main"):
+                (src / d).mkdir(parents=True)
+            man = {"id": "com.claude.selftest", "name": "app_name", "author": "claude", "vendor": "claude",
+                   "version": "v1.0.0", "tag": ["Selftest"], "apiLevel": {"min": "2", "target": "2"},
+                   "icon": "selftest_l.png"}
+            (src / "app.json").write_text(json.dumps(man, indent=4))
+            (src / "app.js").write_text("(function(){ App({ data: {}, page: 'pages/main/main' }); })();\n")
+            (src / "pages/main/main.js").write_text("(function(){ Page({}); })();\n")
+            (src / "out/snap/app.js").write_bytes(fake_snapshot(0x100, b"app"))
+            (src / "out/snap/pages/main/main.js").write_bytes(fake_snapshot(0x101, b"main"))
+            if pld_tool is not None:
+                (src / "pages/main/main.layout.json").write_text(json.dumps(
+                    {"type": "page", "id": "main", "props": {"bg": "#ff000000", "rect": [0, 0, 410, 502]},
+                     "children": []}))
+            else:
+                (src / "pages/main/main.pld").write_bytes(b"PLB\0\0\0\x01\0" + b"\0" * 24)
             (src / "images/selftest_l.png").write_bytes(_tiny_png())
-            (src / "fonts.xml").write_text('<?xml version="1.0"?><body/>\n')
-            (src / "locales/th-TH/fonts.xml").write_text('<?xml version="1.0"?><body th="1"/>\n')
+            (src / "values/fonts.xml").write_text('<?xml version="1.0"?><body/>\n')
+            (src / "values/strings.json").write_text(json.dumps({"app_name": "Selftest"}))
+            (src / "@th-TH/values/strings.json").write_text(json.dumps({"app_name": "Th"}))
             (src / "test/skip.js").write_text("throw 1;\n")
-            (src / "tools/gen.js").write_text("throw 1;\n")
             (src / "README.md").write_text("x\n")
-            comp = jerry_compiler(jerry) if jerry else _fake_compiler
-            print(f"# compiler: {jerry or 'FAKE placeholder (jerry-snapshot not found)'}")
-            rep = build(src, Path(td) / "o1", "both", compile_js=comp)
-            rep2 = build(src, Path(td) / "o2", "both", compile_js=comp)
-            zrep = build(src, Path(td) / "o3", "zip", compile_js=comp)
-            outs = {o["format"]: Path(o["path"]) for o in rep["outputs"]}
-            prc = outs["prc"].read_bytes()
-            check("prc starts with CR v1", prc[:4] == b"CR\x01\x00")
-            locs = _entry_names(prc_tool.parse_prc(prc))
-            check("prc has 3 locale tables", len(locs) == 3, str(list(locs)))
-            want = {H(n): n for n in ("app.json", "app.js", "pages/main/main.js", "images/selftest_l.png",
-                                      "fonts.xml")}
-            for lname, ents in locs.items():
-                missing = [n for h, n in want.items() if h not in ents]
-                check(f"[{lname}] app.json/app.js/page/icon/xml present", not missing, f"missing {missing}")
-                check(f"[{lname}] test/ tools/ README excluded",
-                      not {H("test/skip.js"), H("tools/gen.js"), H("README.md"), H("selftest_l.png")} & set(ents))
-                if ents.get(H("app.json")) is not None:
-                    check(f"[{lname}] app.json verbatim", ents[H("app.json")] == (src / "app.json").read_bytes())
-                if ents.get(H("images/selftest_l.png")) is not None:
-                    check(f"[{lname}] icon is the PNG", ents[H("images/selftest_l.png")][:8] == b"\x89PNG\r\n\x1a\n")
-                if ents.get(H("app.js")) is not None:
-                    check(f"[{lname}] app.js is a v17 snapshot", ents[H("app.js")][:8] == b"JRRY\x11\x00\x00\x00")
-            th = [k for k in locs if "th" in k.lower()]
-            dflt = [k for k in locs if k.lower().startswith("default")]
-            if th and dflt and locs[th[0]].get(H("fonts.xml")) is not None:
-                check("locale override only in th-TH",
-                      locs[th[0]][H("fonts.xml")] != locs[dflt[0]][H("fonts.xml")])
-            check("deterministic (prc+bin sha1 stable)",
-                  [o["sha1"] for o in rep["outputs"]] == [o["sha1"] for o in rep2["outputs"]])
-            binb = outs["bin"].read_bytes()
-            bl = _entry_names(prc_tool.parse_prc(binb))
-            any_tab = next(iter(bl.values()), {})
-            check("bin (H1) holds app.json + app.prc + icon",
-                  {H("app.json"), H("app.prc"), H("selftest_l.png")} <= set(any_tab))
-            if any_tab.get(H("app.prc")) is not None:
-                check("bin's app.prc == the .prc output", any_tab[H("app.prc")] == prc)
-            with zipfile.ZipFile(zrep["outputs"][0]["path"]) as z:
-                check("legacy zip members", sorted(z.namelist()) == ["app.json", "app.prc", "selftest_l.png"])
-            try:
-                build(Path(td) / "nope", Path(td) / "o4", compile_js=comp)
-                check("missing app.json rejected", False)
-            except BuildError:
-                check("missing app.json rejected", True)
-            # real samples, only when the compiler is present
+            rep = build(src, no_compiler=True)
+            outs = [Path(o["path"]) for o in rep["outputs"]]
+            check("outputs out/<id>.prc + out/app.prc",
+                  [p.name for p in outs] == ["com.claude.selftest.prc", "app.prc"] and outs[0].parent == src / "out")
+            prc = outs[0].read_bytes()
+            check("app.prc copy identical", outs[1].read_bytes() == prc)
+            check("used cached snapshots (no compiler)", sorted(rep["notes"]["cached"]) == ["app.js", "pages/main/main.js"])
+            locs = read_prc(prc)
+            check("parse_prc: 3 locales default/en-US/th-TH", list(locs) == list(LOCALES), str(list(locs)))
+            names = ["app.json", "app.js", "pages/main/main.js", "pages/main/main.pld", "images/selftest_l.png",
+                     "values/fonts.xml", "values/strings.bin"]
+            for loc, ents in locs.items():
+                check(f"[{loc}] entries == expected names", set(ents) == {H(n) for n in names},
+                      f"{len(ents)} entries")
+            d = locs["default"]
+            check("app.json re-serialised in system style", d[H("app.json")] == format_app_json(man)
+                  and d[H("app.json")].startswith(b'{\n  "id": "com.claude.selftest",\n'))
+            check("app.js snapshot v17/0x100", prc_tool.snapinfo(d[H("app.js")])["global_flags"] == 0x100)
+            check("layout -> PLB", d[H("pages/main/main.pld")][:4] == b"PLB\0")
+            check("strings.json -> strings.bin", prc_tool.parse_strings(d[H("values/strings.bin")]) ==
+                  [(prc_tool.djb2x("app_name"), "Selftest")])
+            check("th-TH override only in th-TH", prc_tool.parse_strings(locs["th-TH"][H("values/strings.bin")])[0][1]
+                  == "Th" and locs["en-US"][H("values/strings.bin")] == d[H("values/strings.bin")])
+            check("test/ and README excluded", H("test/skip.js") not in d and H("README.md") not in d)
+            rep2 = build(src, td / "o2", no_compiler=True)
+            check("deterministic", rep2["outputs"][0]["sha1"] == rep["outputs"][0]["sha1"])
+            rep3 = build(src, td / "o3" / "x.prc", no_compiler=True, want_bin=True)
+            b = read_prc(Path(rep3["outputs"][-1]["path"]).read_bytes())["default"]
+            check("--bin: outer CR {app.json, icon, app.prc}", b.get(H("app.prc")) == prc
+                  and H("selftest_l.png") in b and H("app.json") in b)
+            # negative cases
+            (src / "out/snap/app.js").write_bytes(fake_snapshot(0x000))
+            check("flags 0x000 snapshot rejected", raises(lambda: build(src, td / "n1", no_compiler=True), "0x100"))
+            (src / "out/snap/app.js").unlink()
+            check("no compiler + no cache -> points at jerry_build.sh",
+                  raises(lambda: build(src, td / "n2", no_compiler=True), "scripts/jerry_build.sh"))
+            (src / "out/snap/app.js").write_bytes(fake_snapshot(0x100, b"app"))
+            (src / "images/selftest_l.png").rename(src / "images/other.png")
+            check("missing icon rejected (--no-gen-icon)",
+                  raises(lambda: build(src, td / "n3", no_compiler=True, gen_icon=False), "images/selftest_l"))
+            if pld_tool is not None:
+                r = build(src, td / "n3b", no_compiler=True)
+                ic = read_prc(Path(r["outputs"][0]["path"]).read_bytes())["default"].get(H("images/selftest_l.png"))
+                check("missing icon generated via pld_tool.icon_png (E's contract)",
+                      ic == pld_tool.icon_png("selftest") and r["notes"]["icon"])
+            (src / "images/other.png").rename(src / "images/selftest_l.png")
+            (src / "app.js").write_text("App({ page: 'pages/nope/nope' });\n")
+            check("missing page target rejected", raises(lambda: build(src, td / "n4", no_compiler=True), "nope.pld"))
+            m2 = dict(man, apiLevel={"min": "1", "target": "2"})
+            (src / "app.json").write_text(json.dumps(m2))
+            check("bad apiLevel rejected", raises(lambda: build(src, td / "n5", no_compiler=True), "apiLevel"))
+            check("missing app.json rejected", raises(lambda: build(td / "nope", td / "n6", no_compiler=True), "app.json"))
+
+            # ---- 2. real firmware: app.json style + Calculator repack through package()
+            if WATCH_DUMP.is_dir():
+                for app in ("com.realthread.Calculator", "com.realthread.Timer"):
+                    data = (WATCH_DUMP / app / "app.prc").read_bytes()
+                    aj = read_prc(data)["default"][H("app.json")]
+                    check(f"format_app_json == {app} in-prc app.json", format_app_json(json.loads(aj)) == aj)
+                calc = (WATCH_DUMP / "com.realthread.Calculator" / "app.prc").read_bytes()
+                up = td / "calc_unpacked"
+                mf = prc_tool.unpack(str(WATCH_DUMP / "com.realthread.Calculator" / "app.prc"), str(up))
+                tree_dir = td / "calc_src"
+                for bl in mf["blobs"]:
+                    h = int(bl["hash"], 16)
+                    loc, rel = ("default", bl["path"])
+                    if rel.startswith("@"):
+                        loc, rel = rel[1:].split("/", 1)
+                    nm = bl["name"] or CALC_PLACEHOLDERS[h]
+                    dst = tree_dir / (nm if loc == "default" else f"@{loc}/{nm}")
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(up / bl["path"], dst)
+                with _hash_override({v: k for k, v in CALC_PLACEHOLDERS.items()}):
+                    r = build(tree_dir, td / "calc_out", no_compiler=True)
+                re_prc = Path(r["outputs"][0]["path"]).read_bytes()
+                check(f"Calculator repack via app_build (collect/validate/package) byte-exact "
+                      f"({len(re_prc)} B, {len(r['notes']['precompiled'])} precompiled js)", re_prc == calc,
+                      f"{len(re_prc)} vs {len(calc)}")
+            else:
+                print(f"# skip firmware repack ({WATCH_DUMP} not present)")
+
+            # ---- 3. real samples with the real compiler
+            jerry = find_jerry_snapshot()
             if jerry:
                 for sample in ("hello_js", "claude_usage"):
                     sdir = REPO / "samples" / sample
                     if not (sdir / "app.json").is_file():
-                        print(f"# skip real build of samples/{sample} (not present)")
+                        print(f"# skip samples/{sample} (not present)")
                         continue
-                    r = build(sdir, Path(td) / sample, "both", compile_js=comp)
-                    check(f"samples/{sample} builds with jerry-snapshot ({len(r['js_compiled'])} js)",
-                          r["outputs"] and r["icon"] is not None)
+                    try:
+                        r = build(sdir, td / sample, jerry=jerry)
+                    except BuildError as e:
+                        check(f"samples/{sample} builds", False, str(e))
+                        continue
+                    ents = read_prc(Path(r["outputs"][0]["path"]).read_bytes())
+                    snaps = [b for b in ents["default"].values() if b[:4] == b"JRRY"]
+                    check(f"samples/{sample}: {len(r['notes']['compiled'])} js compiled, all v17 0x100/0x101",
+                          snaps and len(snaps) == len(r["notes"]["compiled"]) and all(
+                              prc_tool.snapinfo(s)["version"] == 17 and prc_tool.snapinfo(s)["global_flags"]
+                              in JERRY_FLAGS for s in snaps))
             else:
                 print("# skip real sample builds (no jerry-snapshot)")
     except Exception as e:
@@ -380,31 +573,41 @@ def selftest() -> int:
     return 0 if ok else 1
 
 
-# --------------------------------------------------------------------------------------------------- CLI
+# ------------------------------------------------------------------------------------------------ CLI
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("src", nargs="?", help="app source dir (app.json, app.js, pages/, images/, ...)")
-    ap.add_argument("--jerry-snapshot", metavar="PATH", help="jerry-snapshot binary (vendored tools-jerry build)")
-    ap.add_argument("-o", "--out", help="output dir (default SRC/out), or a file path with a single --format")
-    ap.add_argument("--format", choices=FORMATS, default="both",
-                    help="prc = the app.prc itself (primary); bin = CR wrapper of app.json+icon+app.prc (fallback); "
-                         "both (default) = prc+bin; zip = legacy, rejected live with code 2")
-    ap.add_argument("--selftest", action="store_true", help="offline self-test (no watch)")
+    ap.add_argument("src", nargs="?", help="app source dir (app.json, app.js, pages/, images/, values/ ...)")
+    ap.add_argument("--jerry-snapshot", metavar="PATH", help="jerry-snapshot binary (scripts/jerry_build.sh)")
+    ap.add_argument("-o", "--out", help="output dir (default SRC/out) or OUT.prc")
+    ap.add_argument("--bin", action="store_true", help="also write rank-3 <id>.bin (outer CR of app.json+icon+app.prc)")
+    ap.add_argument("--no-gen-icon", action="store_true", help="fail instead of generating a missing images/<icon>")
+    ap.add_argument("--no-compile", action="store_true", help="never run jerry-snapshot; use cached OUT/snap snapshots")
+    ap.add_argument("--selftest", action="store_true", help="offline self-test (no watch, no compiler needed)")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
     if not a.src:
         ap.error("SRC_DIR required (or --selftest)")
     try:
-        rep = build(a.src, a.out, a.format, jerry=a.jerry_snapshot)
+        rep = build(a.src, a.out, a.jerry_snapshot, a.bin, no_compiler=a.no_compile,
+                    gen_icon=not a.no_gen_icon)
     except BuildError as e:
         raise SystemExit(f"app_build: {e}")
-    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    n = rep["notes"]
+    print(f"# {rep['id']} {rep['version']}: compiled {len(n['compiled'])} js, cached {len(n['cached'])}, "
+          f"precompiled {len(n['precompiled'])}, layouts {len(n['layouts'])}, strings {len(n['strings'])}; "
+          f"compiler {rep['compiler'] or '-'}")
+    if n["icon"]:
+        print(f"# {n['icon']}")
+    for loc, ents in rep["entries"].items():
+        print(f"#   [{loc}] {', '.join(ents)}")
     for o in rep["outputs"]:
-        print(f"{o['sha1']}  {o['path']}  ({o['bytes']} bytes)")
-    first = rep["outputs"][0]
-    print(f"\n# install (owner, real watch): python scripts/dfuture_client.py --ble <ADDR> install {first['path']} "
-          f"--launch --i-understand   (stages {first['remote']}); see docs/app-package.md", file=sys.stderr)
+        print(f"{o['sha1']}  {o['bytes']:>8}  {o['path']}")
+    p = rep["outputs"][0]["path"]
+    print(f"\n# install (owner, real watch; rank 1 = /download/{os.path.basename(p)}):\n"
+          f"#   python scripts/dfuture_client.py install <MAC> {p} --ble --launch --i-understand\n"
+          f"# rank 2 if that returns 2: same command with {os.path.join(os.path.dirname(p), 'app.prc')}\n"
+          f"# (ignore dfuture_client's \"does not start with 'PK'\" warning; the package is a CR container)")
     return 0
 
 
