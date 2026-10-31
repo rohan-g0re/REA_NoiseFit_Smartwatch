@@ -167,6 +167,19 @@ serialisation in `encode`]. Schema as used by Creek's samples (CreekSDK `Example
   FNV-1 name hashes) are written by `ResBuilder.replacePicture`, which neither app's Creek path uses for dials [C];
   details in the session-7 notes, not needed for Creek dials.
 
+### 6a. Cross-check against Actions' public Zephyr SDK (github.com/lvgl/lv_port_actions_technology) [C, SDK source]
+
+- The SDK's own `.res` reader matches the native writer: header `"RES\x19"` + u16 count + u16 0xC000 + u8 brgb + u8
+  version + u16 id_start + 4 bytes (tile_compress, compressed_type 2 = LZ4); 16-byte entries {u32 offset, u16 len,
+  u8 type, name[8], u8 len_ext}; picture data = u16 w, u16 h + raw LZ4 block (types 14 RGB565, 15 ARGB8888,
+  5 ARGB8565, 43 LVGL index8, 38 JPEG). Verified by parsing the SDK's sample `bt_watch.res`/`.sty`.
+- The tile codec header in `framework/display/compression/pic_compress.c` is the same 16-byte layout as §6 (magic
+  read as "LZ4C"/"RLEC"/"RAWC" in source = the "C4ZL"/"CELR"/"CWAR" bytes, little-endian u32), 32×32 tiles, LZ4-HC 12.
+- `.sty` element ids are FNV-1 32-bit with init 0 (`h = h*0x01000193 ^ c`), same as the native `calc_hash`.
+- **There is no JSON/Creek dial loader in the public SDK** (no `fade_item`, `array_img`, `/creek`, `dial.json`): the
+  firmware that interprets Creek's container and dial.json is Creek's own closed code. Built-in faces are `.sty` scenes.
+  So the Creek container layout (§2) cannot be checked against firmware source; only the device can confirm it.
+
 ## 7. Verification status
 
 - Container, CRC, header, image header, suffix dispatch, pixel layouts, LZ4 call: **[C]** from asm, reproduced in
