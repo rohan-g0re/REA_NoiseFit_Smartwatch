@@ -127,11 +127,15 @@
   //   7d 1.3B tok / 6 sess
   //   Out 847k today
   //   Active: yes
+  //   Days 0 0 500M 558M 14M 38M 199M     (optional: 7 day totals oldest -> today -> week.days)
+  // The 7d line may end in " / 42%" (optional: % of the weekly limit used -> week.pct, clamped to 0..100).
   // Searched in title + "\n" + text_content, so the lines may also arrive joined by spaces or with a "Claude" prefix.
   // Required: the Today and 7d token counts (payload v1 needs today.tok and week.tok); the rest is optional.
   var RE_CLAUDE = /^\s*claude/i;
   var RE_TODAY = /\btoday[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?\s*tok[a-z]*(?:[\s,\/|;-]*([0-9]+)\s*sess)?/i;
-  var RE_WEEK = /(?:\b7\s*d(?:ays?)?|\bweek)[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?\s*tok[a-z]*(?:[\s,\/|;-]*([0-9]+)\s*sess)?/i;
+  var RE_WEEK = /(?:\b7\s*d(?:ays?)?|\bweek)[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?\s*tok[a-z]*(?:[\s,\/|;-]*([0-9]+)\s*sess[a-z]*)?(?:[\s,\/|;-]*([0-9]+(?:\.[0-9]+)?)\s*%)?/i;
+  // "Days" + exactly 7 numbers (k/M/B suffix optional) separated by spaces/commas: day totals oldest -> today
+  var RE_DAYS = /\bdays[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?[\s,]+([0-9]+(?:\.[0-9]+)?)\s*([kmb])?[\s,]+([0-9]+(?:\.[0-9]+)?)\s*([kmb])?[\s,]+([0-9]+(?:\.[0-9]+)?)\s*([kmb])?[\s,]+([0-9]+(?:\.[0-9]+)?)\s*([kmb])?[\s,]+([0-9]+(?:\.[0-9]+)?)\s*([kmb])?[\s,]+([0-9]+(?:\.[0-9]+)?)\s*([kmb])?(?![0-9.])/i;
   var RE_OUT = /\bout(?:put)?[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?/i;
   var RE_ACTIVE = /\bactive[\s:=-]*(yes|no|true|false|on|off|1|0)\b/i;
   var NOTIF_OFF_KEY = 'claude.usage.notif';     // set to "0" to keep the listener off (launcher-safety switch)
@@ -147,6 +151,21 @@
     if (!isFinite(v)) { return null; }
     if (s === 'k') { m = 1e3; } else if (s === 'm') { m = 1e6; } else if (s === 'b') { m = 1e9; }
     return Math.round(v * m);
+  }
+
+  // number (or numeric string) -> int 0..100, rounded and clamped; null for anything else (unknown)
+  function clampPct(x) {
+    var v;
+    if (typeof x === 'number') {
+      v = x;
+    } else if (typeof x === 'string' && /^\s*-?[0-9]+(?:\.[0-9]+)?\s*$/.test(x)) {
+      v = parseFloat(x);
+    } else {
+      return null;
+    }
+    if (!isFinite(v)) { return null; }
+    v = Math.round(v);
+    return v < 0 ? 0 : (v > 100 ? 100 : v);
   }
 
   function notifEvent(ev) {
@@ -166,7 +185,8 @@
     return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
   }
 
-  // Event -> payload v1 {v, ts, day, act, today:{tok[, sess][, out]}, week:{tok[, sess]}, s, src:'notif'} or null.
+  // Event -> payload v1 {v, ts, day, act, today:{tok[, sess][, out]}, week:{tok[, sess][, pct][, days]}, s,
+  // src:'notif'} or null.  week.day0 is not set (the pages derive it as day - 6); no Days line -> no week.days.
   function parseNotification(ev, nowS) {
     var title, body, text, m, p, lines, i, ts, at, v;
     ev = notifEvent(ev);
@@ -182,6 +202,13 @@
     if (!m) { return null; }
     p.week.tok = expand(m[1], m[2]);
     if (m[3] !== undefined && m[3] !== '') { p.week.sess = parseInt(m[3], 10); }
+    if (m[4] !== undefined && m[4] !== '') { v = clampPct(m[4]); if (v !== null) { p.week.pct = v; } }
+    m = RE_DAYS.exec(text);
+    if (m) {
+      p.week.days = [];
+      for (i = 0; i < 7; i++) { p.week.days.push(expand(m[1 + 2 * i], m[2 + 2 * i])); }
+      for (i = 0; i < 7; i++) { if (!isInt(p.week.days[i])) { delete p.week.days; break; } }
+    }
     m = RE_OUT.exec(text);
     if (m) { v = expand(m[1], m[2]); if (isInt(v)) { p.today.out = v; } }
     m = RE_ACTIVE.exec(text);
@@ -256,6 +283,7 @@
     handleMessage: handleMessage,
     NOTIF_OFF_KEY: NOTIF_OFF_KEY,
     expand: expand,
+    clampPct: clampPct,
     isClaudeNotif: isClaudeNotif,
     parseNotification: parseNotification,
     handleNotification: handleNotification,
