@@ -14,6 +14,13 @@ This is the **dfuture/uRPC (SPP/BLE-0x0800)** stack, not the Creek BLE `.bin` pa
 
 ## 0. TL;DR (the honest state of knowledge)
 
+> **Superseded by live results (2026-10-31/11-01).** The three open rows below are answered. Install package = the
+> **bare CR v1 `app.prc`** (format: `docs/prc-format.md`; why: `docs/install-container.md`). A ZIP was rejected
+> live with ret 2; `scripts/app_build.py` output installed with ret 0, and the app rendered [C live, `PROGRESS.md`
+> "Live install 2026-10-31"]. Launch URI = `prc:///user/apps/<id>/app.prc` (ret 1); the bare id and `internal://`
+> forms return 0 [C live]. `app.json` schema: pulled from Calculator/Timer and checked by `app_build.py` [C]. The
+> table is kept below as the run-9 record.
+
 | Question | Answer | Tag |
 |---|---|---|
 | On-watch, what is an installed app? | a **directory** holding exactly `app.json` + `app.prc` + `<name>_l.png` (live ground truth; each `/system/apps/*` and `/user/apps/*` dir) | [C] live |
@@ -122,7 +129,7 @@ bytes directly — the fastest path to confirming §0's `[?]` rows.
 
 ### Working model (to validate with §3)
 ```
-install archive (one file, pushed to /download/<name>)          [I: ZIP]
+install package (one file, pushed to /download/<name>)          [C live: bare CR app.prc, not ZIP]
 └── unpacked by firmware into the app directory /user/apps/<id>/
     ├── app.json            manifest: id/name/version/uri/icon/… (exact keys [?]; pull to learn)
     ├── app.prc             the app program/resource container    (format [?]; pull to learn)
@@ -141,5 +148,7 @@ Candidate `app.json` keys (to confirm): `id` (`com.claude.hello`), `name`, `vers
 3. `app.prc` byte layout → `pull` a built-in `app.prc` (stored unpacked, so the read path gets it directly). [?]
 4. `svc_user_app_installed_info` JSON keys → call it live (empty body, 3 s). [?]
 
-Until (1)–(3) are confirmed, treat `scripts/app_build.py` output as a **structural best-effort** package, not a
+(1)–(3) are now answered (see the note in §0): (1) the bare `app.prc`, (2) and (3) from the pulled
+`watch-dump` files (`docs/prc-format.md`). `scripts/app_build.py` output installs (ret 0) [C live]. (4) is still open.
+Originally: until (1)–(3) were confirmed, `scripts/app_build.py` output was a **structural best-effort** package, not a
 proven-installable one. See that script's header and `samples/claude_app/README.md`.

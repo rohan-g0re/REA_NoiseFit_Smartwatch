@@ -3,6 +3,12 @@
 Cloud run 10, subagent H. Owner's own Noise ColorFit Pro 6 Max (DFUTURE / RT-Thread PersimWear 1.7.0, fw 1.3.2).
 Interoperability work on owned hardware; nothing here was run against a watch.
 
+**Live result (2026-10-31 ~23:45 UTC): rank 1 confirmed.** A bare CR `app.prc` built by `scripts/app_build.py`,
+pushed to `/download/<id>.prc`, returned `user_app_install -> 0` for `com.claude.hello` and `com.claude.usage`.
+`/user/apps/<id>/{app.json, app.prc, <icon>}` appeared, and the app ran [C live, `PROGRESS.md` "Live install
+2026-10-31"]. The working launch URI is `prc:///user/apps/<id>/app.prc` (ret 1). The bare id and
+`internal://user.apps#<id>/app.prc` both returned 0 [C live].
+
 **Tags.** **[C]** confirmed from bytes / disassembled code (file@offset or file:line given). **[I]** inferred.
 **[?]** open. `wd:` = `watch-dump` worktree (`/home/user/wd/watch-dump`, branch `watch-dump`). `L:` = launcher
 `app.prc` unpacked (`SCRATCH/unpacked/launcher/default/<name>`, names with `/` written as `__`). `SCRATCH` = the run-10
@@ -216,8 +222,9 @@ python scripts/dfuture_client.py --ble install AA:BB:CC:DD:EE:FF /tmp/app.prc --
 python scripts/dfuture_client.py --ble push AA:BB:CC:DD:EE:FF samples/hello_js/out/com.claude.hello.prc /download/simulation/apps/app.prc --i-understand
 #   ... then call user_app_install("/download/simulation/apps/app.prc", 0) via Session.app_install (needs that option).
 
-# Then launch (app_launch ret 1 = success; uri form [?]: the launcher uses {scheme:'prc', authority:'/user/apps/<id>'})
-python scripts/dfuture_client.py --ble launch AA:BB:CC:DD:EE:FF prc:///user/apps/com.claude.hello --i-understand
+# Then launch (app_launch ret 1 = success). Live-confirmed URI form: prc:///user/apps/<id>/app.prc [C];
+# the bare id and internal://user.apps#<id>/app.prc return 0
+python scripts/dfuture_client.py --ble launch AA:BB:CC:DD:EE:FF prc:///user/apps/com.claude.hello/app.prc --i-understand
 ```
 
 How to read the return code:
