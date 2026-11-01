@@ -80,6 +80,7 @@ var MODS = {
            PageTouchEvent: function (pg, e, a, b, cb) { if (e && e.swipe === 'right' && typeof cb === 'function') { cb(); } } },
   transitions: { applist2App: function () {}, appOrPageEnterAnim: function (x) { OUT('ANIM', x === undefined ? null : x); } }
 };
+%(extra)s
 function require(n) { if (!MODS.hasOwnProperty(n)) { throw new Error('no module ' + n); } return MODS[n]; }
 function App(o) { A = o; OUT('APP', o.page); }
 var PAGES = {}, CUR_PAGE = 'pages/main/main', PAGE_TAG = 'SETDATA';
@@ -140,9 +141,10 @@ class Harness(object):
             f.write(text)
         return self.snap(p, strict=strict, name=name)
 
-    def run(self, app_dir, driver, store=None, now=NOW, label="x", svc_mode="none", service=False, app=True):
+    def run(self, app_dir, driver, store=None, now=NOW, label="x", svc_mode="none", service=False, app=True,
+            extra=""):
         pre = self.js("pre_" + label, PRELUDE % {"now_ms": now * 1000, "store": json.dumps(store or {}),
-                                                 "svc_mode": svc_mode})
+                                                 "svc_mode": svc_mode, "extra": extra})
         drv = self.js("drv_" + label, driver + "\nOUT('STORE', STORE);\n")
         snaps = [pre]
         mod = os.path.join(app_dir, "modules", "usageStore.js")
@@ -153,13 +155,19 @@ class Harness(object):
         if os.path.exists(fmt):
             snaps += [self.snap(fmt), self.js("glue_fmt", "MODS['modules/usageFmt'] = module.exports;\n"
                                                           "module = { exports: {} };\n")]
+        for name in ("chatStore", "btlink"):
+            src = os.path.join(app_dir, "modules", name + ".js")
+            if os.path.exists(src):
+                snaps += [self.snap(src), self.js("glue_" + name, "MODS['modules/%s'] = module.exports;\n"
+                                                                    "module = { exports: {} };\n" % name)]
         if service:
             snaps += [self.snap(os.path.join(app_dir, "service", "usageService.js")),
                       self.js("glue_svc", "SVC = module.exports;\nmodule = { exports: {} };\n")]
         if app:
             snaps += [self.snap(os.path.join(app_dir, "app.js")),
                       self.snap(os.path.join(app_dir, "pages", "main", "main.js"))]
-            for name, tag in (("days", "SETDATA_DAYS"), ("dayDetail", "SETDATA_DETAIL")):
+            for name, tag in (("days", "SETDATA_DAYS"), ("dayDetail", "SETDATA_DETAIL"), ("chat", "SETDATA_CHAT"),
+                              ("chatDetail", "SETDATA_CHATD")):
                 src = os.path.join(app_dir, "pages", name, name + ".js")
                 if os.path.exists(src):
                     snaps += [self.js("glue_pg_" + name, "CUR_PAGE = 'pages/%s/%s'; PAGE_TAG = '%s';\n"
@@ -839,6 +847,311 @@ def main(argv):
             sd["lbl_title"].get("value") == "DAY -5" and sd["lbl_big"].get("value") == "0"
             and sd["lbl_share"].get("value") == "-- of the week" and sd["lbl_date"].get("hide") is True
             and sd["fill_share"].get("hide") is True, q([sd.get("lbl_title"), sd.get("lbl_share")]))
+
+    # 17. chat: modules/chatStore.js (thread store, routing), modules/btlink.js (BT off/on with a fake 'bluetooth'),
+    #     pages/chat + pages/chatDetail, main CHAT entry
+    CK = "claude.chat"
+    SK = "claude.chat.state"
+
+    def chat_of(ev):
+        return json.loads((final(ev, "STORE") or {}).get(CK, "[]") or "[]")
+
+    def state_of(ev):
+        return json.loads((final(ev, "STORE") or {}).get(SK, "null") or "null")
+
+    long_text = "x" * 700
+    drv = ("var CS = MODS['modules/chatStore'];\n"
+           "OUT('R', [CS.push('you', ' What is 2+2? ', %d), CS.push('claude', 'Four.', %d), "
+           "CS.push('claude', 'Four.', %d), CS.push('claude', 'Four.', %d), CS.push('bot', 'x', %d), "
+           "CS.push('you', '   ', %d), CS.push('claude', %s, %d)]);\n"
+           "OUT('L', CS.load());\n"
+           % (NOW - 100, NOW - 90, NOW - 40, NOW + 30, NOW, NOW, q(long_text), NOW))
+    rc, ev = h.run(cu, drv, app=False, label="chatpush")
+    lst = final(ev, "L") or []
+    h.check("chatStore push: ok/ok/dup(<60 s)/ok(>=60 s)/bad who/empty/ok",
+            final(ev, "R") == ["ok", "ok", "dup", "ok", "bad who", "empty", "ok"], q(final(ev, "R")))
+    h.check("chatStore push: order oldest first, text trimmed, 700 chars cut to 600",
+            [m["who"] for m in lst] == ["you", "claude", "claude", "claude"] and lst[0]["text"] == "What is 2+2?"
+            and lst[0]["t"] == NOW - 100 and len(lst[3]["text"]) == 600)
+    seed = [{"t": NOW - 1000 + i, "who": "you" if i % 2 == 0 else "claude", "text": "m%d" % i} for i in range(40)]
+    rc, ev = h.run(cu, "var CS = MODS['modules/chatStore'];\nOUT('R', CS.push('claude', 'newest', %d));\n" % NOW,
+                   store={CK: q(seed)}, app=False, label="chatmax")
+    lst = chat_of(ev)
+    h.check("chatStore push: 41st message drops the oldest (max 40)",
+            final(ev, "R") == "ok" and len(lst) == 40 and lst[0]["text"] == "m1" and lst[-1]["text"] == "newest")
+    rc, ev = h.run(cu, "var CS = MODS['modules/chatStore'];\nOUT('L', CS.load());\nOUT('S', CS.getState());\n",
+                   store={CK: "not json", SK: q({"phase": "bogus", "t": 1})}, app=False, label="chatbad")
+    h.check("chatStore: garbage storage -> [] and phase idle",
+            final(ev, "L") == [] and final(ev, "S") == {"phase": "idle", "t": 0, "busy": 0})
+    rc, ev = h.run(cu, "var CS = MODS['modules/chatStore'];\n"
+                   "OUT('W', [CS.wrap('the quick brown fox jumps over the lazy dog', 10), CS.wrap('abcdefghijklmnop', 6), "
+                   "CS.wrap('a\\n\\n\\nb\\n', 10), CS.wrap('\\u201cHi\\u201d \\u2014 it\\u2019s **bold**\\u2026', 30), "
+                   "CS.wrap('', 10)]);\n"
+                   "OUT('F', CS.flatten([{t: %d, who: 'you', text: 'hi there'}, {t: %d, who: 'claude', "
+                   "text: 'one two three four five six seven eight nine ten'}], 10, 3));\n" % (NOW, NOW + 60),
+                   app=False, label="chatwrap")
+    h.check("chatStore wrap: words <= width, long word cut, blank runs collapsed, ASCII quotes/dash, md dropped",
+            final(ev, "W") == [["the quick", "brown fox", "jumps over", "the lazy", "dog"],
+                               ["abcdef", "ghijkl", "mnop"], ["a", "", "b"], ['"Hi" - it\'s bold...'], []],
+            q(final(ev, "W")))
+    fl = final(ev, "F") or []
+    h.check("chatStore flatten: tag line 'YOU  00:37' + text, per-message cap with '... tap for more'",
+            [x["s"] for x in fl] == ["YOU  00:37", "hi there", "CLAUDE  00:38", "one two", "three four",
+                                     "... tap for more"]
+            and [x["idx"] for x in fl] == [0, 0, 1, 1, 1, 1] and fl[0]["kind"] == "tag", q([x["s"] for x in fl]))
+
+    # routing through the service: You -> chat, Claude answer -> chat, Claude usage gist -> usage path unchanged
+    EV_YOU = {"id": 1, "sender": "Shortcuts", "title": " You ", "text_content": "What's the weather?",
+              "arrived_time": NOW - 20}
+    EV_CL = {"id": 2, "sender": "Shortcuts", "title": "Claude", "text_content": "Sunny, 21 C.", "arrived_time": NOW - 10}
+    EV_USE = dict(EV_A, title="Claude usage")
+    rc, ev = h.run(cu, "SVC.onCreate();\nnotify(%s);\nOUT('R1', SVC.state.notifResult);\nnotify(%s);\n"
+                   "OUT('R2', SVC.state.notifResult);\nnotify(%s);\nOUT('R3', SVC.state.notifResult);\nnotify(%s);\n"
+                   "OUT('R4', SVC.state.notifResult);\nnotify(%s);\nOUT('R5', SVC.state.notifResult);\n"
+                   "notify(%s);\nOUT('R6', SVC.state.notifResult);\nnotify(%s);\nOUT('R7', SVC.state.notifResult);\n"
+                   % (q(EV_YOU), q(EV_CL), q(EV_USE), q(EV_CL),
+                      q({"title": "Claude usage", "text_content": "usage unavailable"}),
+                      q({"title": "WhatsApp", "text_content": "Claude: hi"}),
+                      q({"title": "", "text_content": "Claude: from the body", "arrived_time": NOW})),
+                   app=False, service=True, label="chatroute")
+    res = [final(ev, "R%d" % i) for i in range(1, 8)]
+    lst = chat_of(ev)
+    rec = json.loads((final(ev, "STORE") or {}).get(KEY, "null") or "null")
+    h.check("route: You -> 'chat you', Claude -> 'chat claude', 'Claude usage' gist -> usage 'ok', repeat -> dup",
+            res[:4] == ["chat you", "chat claude", "ok", "dup"], q(res))
+    h.check("route: unparsable 'Claude usage' and WhatsApp ignored; empty title + 'Claude:' body -> chat",
+            res[4:] == ["not chat", "not chat", "chat claude"], q(res))
+    h.check("route: thread = you/claude/claude, usage record stored as before (src notif)",
+            [(m["who"], m["text"]) for m in lst] == [("you", "What's the weather?"), ("claude", "Sunny, 21 C."),
+                                                     ("claude", "from the body")]
+            and rec is not None and rec["p"]["today"]["tok"] == 199000000 and rec["p"]["src"] == "notif")
+    h.check("route: state answered after the Claude message", (state_of(ev) or {}).get("phase") == "answered")
+    rc, ev = h.run(cu, "delete MODS['modules/chatStore'];\nSVC.onCreate();\nnotify(%s);\nOUT('R', SVC.state.notifResult);\n"
+                   "notify(%s);\nOUT('R2', SVC.state.notifResult);\n" % (q(EV_A), q(EV_YOU)),
+                   app=False, service=True, label="chatnomod")
+    h.check("route without chatStore: usage path still works, You ignored ('not claude')",
+            final(ev, "R") == "ok" and final(ev, "R2") == "not claude" and CK not in (final(ev, "STORE") or {}))
+
+    # btlink with a fake require('bluetooth'): close/open recorded, getLinkState scripted
+    FAKE_BT = r"""
+var BT_LOG = [], BT_LINK = 1, BT_POWER = 1, BT_LIS = [], BT_FAIL = {}, BT_AUTOLINK = true, BT_STICKY = false;
+MODS.bluetooth = {
+  close: function () { BT_LOG.push('close'); OUT('BT', 'close'); if (BT_FAIL.close) { throw new Error('close'); }
+                       BT_POWER = 0; if (!BT_STICKY) { BT_LINK = 0; } },
+  open: function () { BT_LOG.push('open'); OUT('BT', 'open');
+                      if (BT_FAIL.open) { BT_FAIL.open--; throw new Error('open'); }
+                      BT_POWER = 1; if (BT_AUTOLINK) { BT_LINK = 1; } },
+  getLinkState: function () { if (BT_FAIL.get) { throw new Error('get'); } return BT_LINK; },
+  isPowerOn: function () { return BT_POWER; },
+  onStatusChange: function (f) { BT_LIS.push(f); OUT('BTON', 1); },
+  offStatusChange: function (f) { var i = BT_LIS.indexOf(f); OUT('BTOFF', i >= 0); if (i >= 0) { BT_LIS.splice(i, 1); } }
+};
+"""
+    cyc_drv = "var B = MODS['modules/btlink'];\nvar RES = [];\nfunction cb(r) { RES.push(r); OUT('CB', r); }\n"
+    rc, ev = h.run(cu, cyc_drv + "OUT('S0', B.getState());\nOUT('AV', B.available());\nB.cycle(cb);\n"
+                   "OUT('BUSY', B.busy());\nrunTimeouts();\nOUT('LOG', BT_LOG);\nOUT('BUSY2', B.busy());\nrunTimeouts();\n"
+                   "OUT('LOG2', BT_LOG);\nOUT('FLAG', STORE.btFlag);\n", app=False, extra=FAKE_BT, label="btok")
+    s0 = final(ev, "S0") or {}
+    cbs = [v for t, v in ev if t == "CB"]
+    h.check("btlink getState: {ok, power, link 1, connected} from isPowerOn/getLinkState; available()",
+            s0.get("ok") is True and s0.get("connected") is True and s0.get("link") == 1 and s0.get("power") is True
+            and final(ev, "AV") is True, q(s0))
+    h.check("btlink cycle: close -> link down -> open -> link up, cb once {ok:true}, busy only while running",
+            final(ev, "LOG") == ["close", "open"] and len(cbs) == 1 and cbs[0]["ok"] is True
+            and final(ev, "BUSY") is True and final(ev, "BUSY2") is False, q([final(ev, "LOG"), cbs]))
+    h.check("btlink cycle: 4 s fallback does not open a second time; btFlag ends 1",
+            final(ev, "LOG2") == ["close", "open"] and final(ev, "FLAG") == 1)
+    # link never reported down and the clock frozen: callbacks stall, the fallback timer still re-opens the radio
+    rc, ev = h.run(cu, cyc_drv + "BT_STICKY = true;\nB.cycle(cb);\nB.cycle(cb);\nrunTimeouts();\nOUT('LOG', BT_LOG);\n"
+                   "OUT('N', RES.length);\nNOW_MS += 4000;\nrunTimeouts();\nrunTimeouts();\nrunTimeouts();\n"
+                   "OUT('LOG2', BT_LOG);\nOUT('BUSY', B.busy());\n", app=False, extra=FAKE_BT, label="btstall")
+    cbs = [v for t, v in ev if t == "CB"]
+    h.check("btlink fallback: callbacks stalled -> open() from the hard timer on the first timer run",
+            final(ev, "LOG") == ["close", "open"], q(final(ev, "LOG")))
+    h.check("btlink busy: 2nd cycle during a running one -> {ok:false, err:'busy'}, radio untouched",
+            cbs and cbs[0] == {"ok": False, "err": "busy"} and final(ev, "LOG")[:1] == ["close"])
+    h.check("btlink fallback: cycle completes later without a second open(), busy cleared",
+            final(ev, "LOG2") == ["close", "open"] and len(cbs) == 2 and cbs[1]["ok"] is True
+            and final(ev, "BUSY") is False, q([final(ev, "LOG2"), cbs]))
+    rc, ev = h.run(cu, cyc_drv + "BT_FAIL.open = 1;\nB.cycle(cb);\nrunTimeouts();\nOUT('LOG', BT_LOG);\n"
+                   "OUT('P', BT_POWER);\n", app=False, extra=FAKE_BT, label="btopenfail")
+    cbs = [v for t, v in ev if t == "CB"]
+    h.check("btlink: open() throws once -> cb {ok:false, err:'open failed'}, fallback retries open, radio on",
+            final(ev, "LOG") == ["close", "open", "open"] and final(ev, "P") == 1 and cbs
+            and cbs[0]["ok"] is False and cbs[0]["err"] == "open failed", q([final(ev, "LOG"), cbs]))
+    rc, ev = h.run(cu, cyc_drv + "BT_FAIL.close = true;\nB.cycle(cb);\nrunTimeouts();\nOUT('LOG', BT_LOG);\n",
+                   app=False, extra=FAKE_BT, label="btclosefail")
+    h.check("btlink: close() throws -> still open() (radio never left off), no exception",
+            rc == 0 and final(ev, "LOG") == ["close", "open"], q(final(ev, "LOG")))
+    rc, ev = h.run(cu, cyc_drv + "setTimeout = function () { throw new Error('no timers'); };\nB.cycle(cb);\n"
+                   "OUT('LOG', BT_LOG);\n", app=False, extra=FAKE_BT, label="btnotimer")
+    cbs = [v for t, v in ev if t == "CB"]
+    h.check("btlink: setTimeout throwing -> open() called at once, cb ok",
+            rc == 0 and final(ev, "LOG") == ["close", "open"] and cbs and cbs[0]["ok"] is True, q(final(ev, "LOG")))
+    rc, ev = h.run(cu, cyc_drv + "var W = [];\nvar hd = B.watch(function (s) { W.push(s.connected); });\n"
+                   "BT_LINK = 0; BT_LIS[0]({power: 1, link: 0});\nB.unwatch(hd);\nOUT('W', W);\nOUT('NL', BT_LIS.length);\n",
+                   app=False, extra=FAKE_BT, label="btwatch")
+    h.check("btlink watch/unwatch: onStatusChange -> fn(state), offStatusChange(same fn)",
+            final(ev, "W") == [False] and final(ev, "NL") == 0 and final(ev, "BTOFF") is True)
+    rc, ev = h.run(cu, cyc_drv + "OUT('S', B.getState());\nOUT('AV', B.available());\nB.cycle(cb);\nrunTimeouts();\n",
+                   app=False, label="btnone")
+    s0 = final(ev, "S") or {}
+    cbs = [v for t, v in ev if t == "CB"]
+    h.check("btlink without require('bluetooth'): getState ok false + error, available false, no throw",
+            s0.get("ok") is False and "bluetooth" in str(s0.get("error")) and final(ev, "AV") is False and rc == 0)
+
+    # pages/chat
+    CH = "PAGES['pages/chat/chat']"
+    thread = [{"t": NOW - 300, "who": "you", "text": "What is the capital of France?"},
+              {"t": NOW - 290, "who": "claude", "text": "Paris is the capital of France. It is also its largest city."},
+              {"t": NOW - 100, "who": "you", "text": "And of Spain?"},
+              {"t": NOW - 90, "who": "claude", "text": "Madrid."}]
+    chat_life = lifecycle + "P.onHide(); %s.onLoad({}); %s.onShow();\n" % (CH, CH)   # navigateTo hides main
+    rc, ev = h.run(cu, chat_life + "%s.onLineTap({type: 'tap', target: {id: 'tap_10'}});\n"
+                   "%s.onLineTap({type: 'tap', target: {id: 'tap_0'}});\n" % (CH, CH),
+                   store={CK: q(thread)}, label="chatpage")
+    sd = last_setdata(ev, "SETDATA_CHAT")
+    lines = [sd.get("ln_%d" % i, {}).get("value") if not sd.get("ln_%d" % i, {}).get("hide") else None
+             for i in range(11)]
+    navs = [v for t, v in ev if t == "NAV"]
+    h.check("chat page: 11 lines = tags + wrapped text, newest at the bottom",
+            lines == ["YOU  00:32", "What is the capital of", "France?", "CLAUDE  00:32", "Paris is the capital of",
+                      "France. It is also its", "largest city.", "YOU  00:35", "And of Spain?", "CLAUDE  00:35",
+                      "Madrid."], q(lines))
+    h.check("chat page: tag colours (you blue, claude accent), empty hint hidden, link 'BT API unavailable'",
+            sd["ln_0"].get("foreground") == 0xff7fb2e5 and sd["ln_3"].get("foreground") == 0xffd97757
+            and sd["lbl_empty"].get("hide") is True and sd["lbl_link"].get("value") == "BT API unavailable"
+            and sd["ov_bg"].get("hide") is True)
+    h.check("chat page: tap line -> navigateTo chatDetail {index}; double tap within 800 ms ignored",
+            navs == [{"url": "pages/chatDetail/chatDetail", "value": {"index": 3}}], q(navs))
+    many = [{"t": NOW - 1000 + 10 * i, "who": "you" if i % 2 == 0 else "claude", "text": "msg %d" % i}
+            for i in range(10)]
+    rc, ev = h.run(cu, chat_life + "OUT('M', 1);\n%s.onUpTap({type: 'tap'});\nOUT('M2', 1);\n%s.onUpTap({type: 'tap'});\n"
+                   "%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\nOUT('M3', 1);\n%s.onDnTap({type: 'tap'});\n"
+                   "OUT('OFF', %s.offset);\nsystemStorage.setItem(%s, %s);\nOUT('OFF2', %s.offset);\n"
+                   % (CH, CH, CH, CH, CH, CH, q(CK), q(q(many + [{"t": NOW, "who": "claude", "text": "new"}])), CH),
+                   store={CK: q(many)}, label="chatscroll")
+    seg = lambda a, b: last_setdata([e for e in ev[[t for t, _ in ev].index(a):[t for t, _ in ev].index(b)]],
+                                    "SETDATA_CHAT")
+    s1 = last_setdata(ev[:[t for t, _ in ev].index("M")], "SETDATA_CHAT")
+    s2 = seg("M", "M2")
+    s3 = seg("M2", "M3")
+    h.check("chat scroll: bottom shows msg 9 last, '^' shown, 'v' hidden",
+            s1["ln_10"].get("value") == "msg 9" and s1["lbl_up"].get("visible") and s1["lbl_dn"].get("hide"))
+    h.check("chat scroll: up 5 lines -> 'v' shown; up past the top clamps (offset 9, first line 'YOU  00:20')",
+            s2["lbl_dn"].get("visible") is True and s3["ln_0"].get("value") == "YOU  00:20"
+            and s3["lbl_up"].get("hide") is True, q([s3.get("ln_0")]))
+    h.check("chat scroll: down 5 -> offset 4; a new message jumps back to the bottom (offset 0)",
+            final(ev, "OFF") == 4 and final(ev, "OFF2") == 0)
+    rc, ev = h.run(cu, chat_life, label="chatempty")
+    sd = last_setdata(ev, "SETDATA_CHAT")
+    h.check("chat page: empty thread -> 'No messages yet' / 'tap ASK and speak', lines hidden, ASK shown",
+            sd["lbl_empty"].get("value") == "No messages yet" and sd["lbl_empty2"].get("visible")
+            and sd["ln_0"].get("hide") is True and sd["lbl_ask"].get("value") == "ASK" and rc == 0)
+    # ASK without the bluetooth module: message, nothing else
+    rc, ev = h.run(cu, chat_life + "OUT('A', %s.onAskTap({type: 'tap'}));\n" % CH, label="chatasknone")
+    sd = last_setdata(ev, "SETDATA_CHAT")
+    h.check("chat ASK without require('bluetooth'): 'unavailable', 'BT API unavailable', no state write, no overlay",
+            final(ev, "A") == "unavailable" and sd["lbl_link"].get("value") == "BT API unavailable"
+            and SK not in (final(ev, "STORE") or {}) and sd["ov_bg"].get("hide") is True)
+    rc, ev = h.run(cu, chat_life + "BT_FAIL.get = true;\nOUT('A', %s.onAskTap({type: 'tap'}));\n" % CH,
+                   extra=FAKE_BT, label="chataskerr")
+    h.check("chat ASK when getLinkState throws: 'unavailable', radio untouched",
+            final(ev, "A") == "unavailable" and "BT" not in [t for t, _ in ev])
+    # ASK with the fake module: reconnecting overlay, busy guard, listening 20 s, closed by a message / timeout
+    rc, ev = h.run(cu, chat_life + "OUT('A1', %s.onAskTap({type: 'tap'}));\nOUT('ST1', JSON.parse(STORE[%s]));\n"
+                   "OUT('M1', 1);\nNOW_MS += 1000;\nOUT('A2', %s.onAskTap({type: 'tap'}));\nrunTimeouts();\n"
+                   "OUT('ST2', JSON.parse(STORE[%s]));\nOUT('M2', 1);\nNOW_MS += 21000;\n%s.tick();\nOUT('M3', 1);\n"
+                   "%s.onHide();\nOUT('NBT', BT_LIS.length);\n"
+                   % (CH, q(SK), CH, q(SK), CH, CH), extra=FAKE_BT, label="chatask")
+    tags = [t for t, _ in ev]
+    s1 = last_setdata(ev[:tags.index("M1")], "SETDATA_CHAT")
+    s2 = last_setdata(ev[tags.index("M1"):tags.index("M2")], "SETDATA_CHAT")
+    s3 = last_setdata(ev[tags.index("M2"):tags.index("M3")], "SETDATA_CHAT")
+    st1 = final(ev, "ST1") or {}
+    st2 = final(ev, "ST2") or {}
+    h.check("chat ASK: 'cycling', state listening busy 1, close() called, overlay 'Reconnecting...'",
+            final(ev, "A1") == "cycling" and st1.get("phase") == "listening" and st1.get("busy") == 1
+            and s1["lbl_ov1"].get("value") == "Reconnecting..." and s1["lbl_phase"].get("value") == "reconnecting..."
+            and "close" in [v for t, v in ev[:tags.index("M1")] if t == "BT"], q([st1, s1.get("lbl_ov1")]))
+    h.check("chat ASK: 2nd tap while the cycle runs -> 'busy' (no 2nd close)",
+            final(ev, "A2") == "busy" and [v for t, v in ev if t == "BT"].count("close") == 1)
+    h.check("chat ASK: after the cycle busy 0, overlay 'Listening...' / 'speak now', link connected",
+            st2.get("busy") == 0 and st2.get("t") == NOW + 1 and s2["lbl_ov1"].get("value") == "Listening..."
+            and s2["lbl_ov2"].get("value") == "speak now" and s2["lbl_ov3"].get("value") == "link back: connected"
+            and s2["lbl_link"].get("value") == "link: connected", q([st2, s2.get("lbl_ov1"), s2.get("lbl_link")]))
+    h.check("chat ASK: overlay hidden 21 s after the cycle; onShow watch registered, onHide unregisters",
+            s3["ov_bg"].get("hide") is True and s3["btn_ov"].get("hide") is True and final(ev, "NBT") == 0
+            and "BTON" in tags and final(ev, "BTOFF") is True)
+    rc, ev = h.run(cu, chat_life + "%s.onAskTap({type: 'tap'});\nrunTimeouts();\nrunTimeouts();\nOUT('M1', 1);\n"
+                   "runTimeouts();\nCS0 = MODS['modules/chatStore'];\nCS0.handleAny(%s, MODS['modules/usageStore']);\n"
+                   "OUT('M2', 1);\nCS0.handleAny(%s, MODS['modules/usageStore']);\nOUT('M3', 1);\n"
+                   % (CH, q(EV_YOU), q(EV_CL)), svc_mode="silent", extra=FAKE_BT + "var CS0;\n", label="chatmsg")
+    tags = [t for t, _ in ev]
+    s1 = last_setdata(ev[:tags.index("M1")], "SETDATA_CHAT")
+    s2 = last_setdata(ev[tags.index("M1"):tags.index("M2")], "SETDATA_CHAT")
+    s3 = last_setdata(ev[tags.index("M2"):tags.index("M3")], "SETDATA_CHAT")
+    h.check("chat: 'You' notification closes the overlay, shows the question, 'Claude is thinking...'",
+            s1["ov_bg"].get("visible") is True and s2["ov_bg"].get("hide") is True
+            and s2["ln_1"].get("value") == "What's the weather?" and s2["lbl_phase"].get("value") == "Claude is thinking...",
+            q([s2.get("ln_1"), s2.get("lbl_phase")]))
+    h.check("chat: 'Claude' notification -> answer line, phase 'answered 00:36'",
+            s3["ln_3"].get("value") == "Sunny, 21 C." and s3["lbl_phase"].get("value") == "answered 00:36",
+            q([s3.get("ln_3"), s3.get("lbl_phase")]))
+    rc, ev = h.run(cu, chat_life + "%s.onAskTap({type: 'tap'});\nrunTimeouts();\nOUT('M', 1);\n"
+                   "%s.onOverlayTap({type: 'tap'});\nOUT('ST', JSON.parse(STORE[%s]));\n%s.onBackTap({type: 'tap'});\n"
+                   "%s.onPageTouch({swipe: 'right'});\n" % (CH, CH, q(SK), CH, CH), extra=FAKE_BT, label="chatclose")
+    h.check("chat: overlay tap after the cycle -> phase idle; back button + swipe -> one navigateBack",
+            (final(ev, "ST") or {}).get("phase") == "idle" and len([1 for t, _ in ev if t == "BACK"]) == 1)
+    rc, ev = h.run(cu, chat_life + "runTimeouts();\nOUT('NL', NOTIFS.length);\nnotify(%s);\nOUT('PR', %s.notifResult);\n"
+                   "%s.onHide();\nOUT('NL2', NOTIFS.length);\n" % (q(EV_CL), CH, CH), svc_mode="silent",
+                   label="chatfallback")
+    h.check("chat page fallback listener (no service): Claude notification stored, listener dropped on hide",
+            final(ev, "PR") == "chat claude" and final(ev, "NL2") == 0
+            and chat_of(ev) == [{"t": NOW - 10, "who": "claude", "text": "Sunny, 21 C."}], q(final(ev, "PR")))
+
+    # main CHAT entry
+    rc, ev = h.run(cu, lifecycle + "P.onChatTap({type: 'tap'});\n", label="mainchat")
+    sd = last_setdata(ev)
+    h.check("main: CHAT pill shown even while waiting for PC; tap -> navigateTo pages/chat/chat",
+            sd.get("lbl_chat", {}).get("visible") is True and sd.get("btn_chat", {}).get("visible") is True
+            and [v for t, v in ev if t == "NAV"] == [{"url": "pages/chat/chat"}])
+    rc, ev = h.run(cu, lifecycle + "runTimeouts();\nnotify(%s);\nOUT('PR', P.notifResult);\nnotify(%s);\n"
+                   "OUT('PR2', P.notifResult);\n" % (q(EV_YOU), q(EV_A)), svc_mode="silent", label="mainroute")
+    h.check("main page fallback listener: You -> 'chat you', usage gist -> 'ok' (199M rendered)",
+            final(ev, "PR") == "chat you" and final(ev, "PR2") == "ok"
+            and last_setdata(ev).get("lbl_big", {}).get("value") == "199M")
+
+    # pages/chatDetail
+    CD = "PAGES['pages/chatDetail/chatDetail']"
+    words = " ".join("word%02d" % i for i in range(60))
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 1});\nOUT('M', 1);\n%s.onDnTap({type: 'tap'});\nOUT('M2', 1);\n"
+                   "%s.onDnTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n"
+                   % (CD, CD, CD, CD, CD),
+                   store={CK: q([thread[0], {"t": NOW - 60, "who": "claude", "text": words}])}, label="chatd")
+    tags = [t for t, _ in ev]
+    s1 = last_setdata(ev[:tags.index("M")], "SETDATA_CHATD")
+    s2 = last_setdata(ev[tags.index("M"):tags.index("M2")], "SETDATA_CHATD")
+    s3 = last_setdata(ev, "SETDATA_CHATD")
+    h.check("chatDetail: title 'CLAUDE  00:36', 14 lines, 'lines 1-14 of 20', '^' hidden",
+            s1["lbl_title"].get("value") == "CLAUDE  00:36" and s1["ln_0"].get("value") == "word00 word01 word02"
+            and s1["lbl_pos"].get("value") == "lines 1-14 of 20" and s1["lbl_up"].get("hide") is True,
+            q([s1.get("lbl_title"), s1.get("ln_0"), s1.get("lbl_pos")]))
+    h.check("chatDetail: down -> lines 7-20 (clamped), 'v' hidden; up twice -> back to 1",
+            s2["lbl_pos"].get("value") == "lines 7-20 of 20" and s2["lbl_dn"].get("hide") is True
+            and s3["lbl_pos"].get("value") == "lines 1-14 of 20", q([s2.get("lbl_pos"), s3.get("lbl_pos")]))
+    rc, ev = h.run(cu, "var D = %s;\nOUT('IDX', [D.pickIndex({index: 2}), D.pickIndex({value: {index: 1}}), "
+                   "D.pickIndex('3'), D.pickIndex(0), D.pickIndex({}, {selMsg: 4}), D.pickIndex(null), "
+                   "D.pickIndex('x', null)]);\n" % CD, label="chatdidx")
+    h.check("chatDetail pickIndex: o.index / o.value.index / string / number / app selMsg / newest (-1)",
+            final(ev, "IDX") == [2, 1, 3, 0, 4, -1, -1], q(final(ev, "IDX")))
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 9});\n" % CD, store={CK: q(thread)}, label="chatdlast")
+    sd = last_setdata(ev, "SETDATA_CHATD")
+    h.check("chatDetail: out-of-range index -> newest message ('Madrid.'), no pos line",
+            sd["ln_0"].get("value") == "Madrid." and sd["ln_1"].get("hide") is True and sd["lbl_pos"].get("hide") is True)
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 0});\n" % CD, label="chatdnone")
+    sd = last_setdata(ev, "SETDATA_CHATD")
+    h.check("chatDetail: empty thread -> 'no message'", sd["lbl_empty"].get("value") == "no message" and rc == 0)
 
     # 11. hello_js
     rc, ev = h.run(os.path.join(SAMPLES, "hello_js"), "A.onLaunch({}); P.onLoad({}); P.onShow(); P.onExit();\n",

@@ -25,9 +25,13 @@ inside try/catch; missing payload fields render as `--`.
 | `modules/usageFmt.js` | pure helpers for the day pages (`require('modules/usageFmt')`): `human`, `clampPct`, `pctText`, `validDay`, `addDays`, `weekdayName`, `dd2`, `isoDate`, `weekRows(p)` (7 rows oldest -> today or null), `readStored`, `localDay` |
 | `pages/days/days.js` + `.layout.json` | the last 7 days: one tappable row each (weekday + date, tokens, proportional bar), footer `7d 1.3B - WEEK 42%`, "no daily data" when `week.days` is absent |
 | `pages/dayDetail/dayDetail.js` + `.layout.json` | one day: weekday title, Today badge (last row), big token number, date, "% of the week" + bar |
+| `modules/chatStore.js` | chat thread (`claude.chat`, `claude.chat.state`), notification routing `handleAny` (usage first, then You/Claude), `wrap`/`flatten`/`hhmm` display helpers; see Chat |
+| `modules/btlink.js` | Bluetooth Classic off/on (`require('bluetooth').close()/open()`) with a hard 4 s re-open, `getState`, `watch`/`unwatch`; see Chat |
+| `pages/chat/chat.js` + `.layout.json` | chat thread (11 wrapped lines, scroll, tap for detail), ASK button + Listening overlay, live link line |
+| `pages/chatDetail/chatDetail.js` + `.layout.json` | one message in full, 14 lines per page |
 | `values/strings.json` | `{"app_name": "Claude Usage"}` → `values/strings.bin` |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
-| `test_harness.py` | stdlib jerry harness (below); not packaged. 127 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, days/dayDetail pages and navigation |
+| `test_harness.py` | stdlib jerry harness (below); not packaged. 173 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, days/dayDetail pages and navigation, chat store/routing, btlink cycle with a fake `bluetooth` module (fallback re-open, busy, failures), chat/chatDetail pages, CHAT entry |
 
 Payload field names used, all from `scripts/usage_payload.py:169-188`: `v, ts, day, act, today.{tok,sess,cost_cents},
 week.{tok,days}, month.tok, model`, plus the v1 additions `week.pct` (int 0-100 or null), `sess.pct` (5-hour session
@@ -187,6 +191,85 @@ use the off switch); which `sender` tag a Shortcuts notification gets (irrelevan
 whether the launcher's gates (`notificationEnable == 1`, iOS `senders` map) also apply natively before our callback;
 whether `arrived_time` is the watch clock (assumed); whether iOS truncates `text_content` (all four lines are about
 90 characters).
+
+## Chat ("Claude Watch" Shortcut thread)
+
+The owner's iPhone Shortcut **Claude Watch** does: Dictate Text, then **Ask Claude** (the Claude iOS app's own
+Shortcut action, on his subscription), then Show Notification (title `Claude`, body = answer), then Speak Text.
+Optionally a first Show Notification titled `You` carries the dictated question. NoiseFit mirrors both notifications
+to the watch, and the app keeps them as a chat thread. An iOS automation **"When <watch> connects (Bluetooth) ->
+run Claude Watch"** starts the Shortcut. The watch's ASK button triggers it by switching the watch's Bluetooth
+Classic radio off and on again.
+
+```
+ watch: CHAT pill (main) -> pages/chat -> tap ASK
+   |  btlink.cycle(): bluetooth.close() -> link down (<=3 s) -> 0.5 s -> bluetooth.open() -> link up (<=15 s)
+   |                  (hard 4 s fallback open() no matter what; state 'listening' busy 1 -> overlay "Reconnecting...")
+   v
+ iPhone: HFP link reconnects -> automation "Bluetooth connected" -> Shortcut "Claude Watch"
+   |  Dictate Text (owner speaks; overlay "Listening... speak now", 20 s after the link is back)
+   |  [Show Notification title "You", body = question]   -> watch: thread += YOU,    phase 'waiting'
+   |  Ask Claude -> Show Notification title "Claude", body = answer
+   v                                                     -> watch: thread += CLAUDE, phase 'answered'
+ watch: system.notification.onNotification (service, or the visible page as fallback)
+        -> chatStore.handleAny(ev): usageStore.handleNotification first (unchanged), then You/Claude -> 'claude.chat'
+        -> pages/chat redraws on systemStorage.onChange('claude.chat' / 'claude.chat.state')
+```
+
+* **Files**: `modules/chatStore.js` (store, routing, wrap/flatten helpers), `modules/btlink.js` (radio cycle),
+  `pages/chat/chat.js` + `.layout.json`, `pages/chatDetail/chatDetail.js` + `.layout.json`. The service and the main
+  page's fallback listener call `chatStore.handleAny` (and fall back to `usageStore.handleNotification` when the
+  module is missing).
+* **Routing** (in this order): (1) `usageStore.handleNotification` runs unchanged; any result except `unparsed` /
+  `not claude` means the notification was a usage one, and it stays on that path. (2) Title trimmed and lowercased:
+  exactly `you` -> `who: you`; starts with `claude` and is not `claude usage` -> `who: claude`. (3) When the title is
+  empty or `shortcuts` [?], a body that starts with `You:` / `Claude:` routes the same way, with the prefix removed.
+  Results: `chat you`, `chat claude`, `dup`, `empty`, `store failed`, `not chat`. An unparsable `Claude usage`
+  notification is ignored.
+* **Keys**: `claude.chat` = JSON array, oldest first, at most **40** `{t: secs, who: "you"|"claude", text}`. `t` is
+  `arrived_time`, or the watch clock when that is missing. Text is trimmed and cut to **600** chars. The same `who` +
+  `text` within **60 s** of an existing entry is dropped (`dup`). `claude.chat.state` = `{phase:
+  "idle"|"listening"|"waiting"|"answered", t, busy: 0|1}`.
+* **Thread layout** (`pages/chat`): `lbl_title` "CLAUDE CHAT", `lbl_back` + `btn_back`, `lbl_link` (live link
+  state), `ln_0..ln_10` (11 single-line labels, x 30, y 92 + 26 i, 312x26, 22 px, left), `tap_0..tap_10`
+  (transparent buttons over the lines, `onLineTap`), `lbl_up`/`btn_up` and `lbl_dn`/`btn_dn` (right column, 5 lines
+  per tap), `lbl_empty`/`lbl_empty2`, `ask_bg` + `lbl_ask` + `btn_ask` (`onAskTap`), `lbl_phase`, and the overlay
+  `ov_bg`, `lbl_ov1..lbl_ov5`, `btn_ov` (`onOverlayTap`). The overlay covers the thread only, so ASK stays
+  reachable. Swipe right goes back; swipe down/up scrolls.
+* **Text wrapping**: labels are treated as single-line [I] (no shipped layout shows a wrapping label; type 0x0d
+  "multi-line text box" exists but its props are unverified). So `chatStore.flatten()` turns each message into a tag
+  line (`YOU  09:41` / `CLAUDE  09:42`, blue / accent) plus its text, word-wrapped by `chatStore.wrap()` to **26
+  chars** per line. Words longer than 26 chars are cut. A message shows at most 8 lines here, and if it is longer
+  the 8th reads `... tap for more`. Curly quotes, dashes, the ellipsis and nbsp become ASCII; markdown `**`, `__`,
+  backticks and heading `#`s are dropped. The page shows the last 11 lines of that flat list (newest at the bottom),
+  and a new message scrolls back to the bottom.
+* **Detail** (`pages/chatDetail`): `lbl_title`, `ln_0..ln_13` (14 lines, y 80 + 26 i), `lbl_up`/`btn_up`,
+  `lbl_dn`/`btn_dn` (12 lines per step), `lbl_pos` ("lines 1-14 of 20"), `lbl_empty`, `lbl_back` + `btn_back`.
+  `navigateTo` passes `value: {index}`, and the page also leaves the index in `app.getInstance().selMsg`. An index
+  out of range shows the newest message.
+* **ASK safety** (`modules/btlink.js`, the launcher's own calls: `systemStorage.setItem('btFlag', 0|1)` +
+  `require('bluetooth').close()` / `.open()`, `getLinkState() == 1`, `isPowerOn()`,
+  `onStatusChange`/`offStatusChange`, all [C] from launcher bytecode). This toggles the **whole Classic radio**, not
+  one link. (1) Right after `close()` a 4 s timer calls `open()` unless an `open()` already succeeded, whatever the
+  callbacks did. If `setTimeout` throws, `open()` runs at once, and a failed `open()` is retried by that timer.
+  (2) If `require('bluetooth')` is missing or `getState()` reports an error, the tap shows `BT API unavailable` and
+  changes nothing. (3) A tap while a cycle runs is ignored: state `listening` with `busy: 1` younger than 30 s, or
+  `btlink.busy()`. A second `cycle()` answers `{ok:false, err:'busy'}`. (4) The link state comes from `getState()`
+  on load, every 30 s and after a cycle, plus `btlink.watch()` (= `onStatusChange`), which is registered in `onShow`
+  and removed in `onHide`/`onExit`. (5) After the cycle the overlay shows "Listening... / speak now" for 20 s, or
+  until a `You`/`Claude` message arrives, or until it is tapped.
+* **Limits**: 40 messages, 600 chars each, 8 lines per message in the thread, 26 chars per line. iOS/ANCS may
+  truncate `text_content` [?]. There is no reply path to Claude from the watch; the question is spoken to the phone.
+
+Open [?]: whether `require('bluetooth')` is reachable from a `/user/apps` app (the launcher is the only caller seen);
+whether the iPhone automation fires on an HFP reconnect started by the watch (iOS lists the watch as a Bluetooth
+device, so expected, untested); whether Dictate Text starts without unlocking the phone; which title ANCS reports for
+a Shortcuts "Show Notification" (we assume the title set in the action, and also accept `You:`/`Claude:` body
+prefixes under an empty/`Shortcuts` title); whether the official Claude app's own notifications (title "Claude") also
+arrive and would be added as `claude` messages (expected and harmless); the real pixel width of defaultFont at 22 px
+(26 chars per 312 px assumes about 12 px/char; change `WRAP` in chat.js/chatDetail.js); swipe direction naming in
+`touch.PageTouchEvent` (down = older lines assumed); whether a hidden transparent button still takes taps (same
+assumption as the rest of the app); whether a second `onStatusChange` listener replaces the launcher's.
 
 ## Build
 
