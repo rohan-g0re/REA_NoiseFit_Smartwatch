@@ -109,6 +109,29 @@ So a source tree looked like `app.js, app.json, modules/, pages/, panels/, servi
 The firmware almost certainly never reads `field4`, since it has no pool to index [I]. `build_prc` still
 reproduces it exactly, so generated containers look like the firmware's own.
 
+### 4.1 Re-check against the bytes (2026-11-01): name-pool offset confirmed, pool absent
+
+The parallel run-10 session (branch `origin/cloud/run10`, commit `9e89e75`, where the field is called `extra`)
+reached the same conclusion on its own: "offset of the entry's name in a name pool that is not stored in the
+file". Both claims were re-tested on the four pulled containers:
+
+| test | result |
+|---|---|
+| Delta rule above, in all 3 locale tables. Overridden entries use the locale pool name; shared ones use the default name | **1350 consecutive known-name pairs match, 0 mismatch** (Calculator 81, Timer 102, launcher 1113, panels 54; this includes 2 override pairs each in Calculator, Timer and launcher) [C] |
+| First field4 in pool order equals the table size, in every table of every file | holds in all 12 tables [C] |
+| Is a pool stored anywhere? Mark the outer header, every blob and every table, then look at the rest | every remaining byte is zero alignment padding: Calculator 54 B, Timer 60, launcher 941, panels 35, **none non-zero** [C] |
+| Does `field4` point at the entry's own name? Tried as an absolute offset, relative to its table, to the end of the outer header, and to the first table | **0 hits out of 1362 known entries** (tried both the bare and the `res/`-prefixed name) [C]. Calculator `0x264` (exceptionHandler.js): file@612 is snapshot bytes (`mainWindow/mainW…`); table+0x264 = @65508 is an en-US table row |
+| Where would a pool start? | table-relative, directly after each table: that is the next table's magic for default and en-US, and **exactly EOF** for th-TH (Calculator 65936+0x208 = 66456 = EOF; Timer 212364, launcher 3699376, panels 1542736, all EOF) [C] |
+| Runs of 3 or more NUL-terminated path-like strings anywhere in a file | none in Calculator, Timer or panels. Launcher has 4, all 3-character junk inside PGF blobs, e.g. `GBG\0L-0\0415\0` @3133118 in `imageslist/breathe_l.png` (the others are in `imageslist/timer_l.png` and `ecdc50c4`) [C] |
+| Known names that do appear NUL-terminated in the files | they sit inside PLB layouts as image references (Calculator `images/Combined-Shape.png` @17099, inside `pages/mainWindow/mainWindow.pld` @14188+3232), not in a pool [C] |
+
+**Verdict: [C].** `field4` is the offset each entry's name *would* have in a string pool starting right after its
+table, which is the name-pool-offset reading (both runs). The pool is **not stored** in any of the four files. The pool
+*spellings* (`res/`, `values-en-US`) stay [I]; only their lengths are observable. `build_prc` writes exactly these
+values, and `prc_tool.py --selftest` rebuilds all four files byte-exact (round trip + convention rebuild), so the
+writer needs no change. The check was an ad-hoc script (not committed) that uses only `prc_tool.parse_prc`,
+`pool_name` and `_KNOWN`.
+
 ## 5. Body ordering (solved, byte-exact)
 
 [C] Pool order is the same as body order. The rules, checked against every known name in all four files by
@@ -170,7 +193,7 @@ Runtime references come without extension in places (`require('modules/calcOpera
 |---|---|---|
 | `JRRY` | JerryScript snapshot v17. Header `<4sIIII>` magic, version=17, global_flags, lit_table_offset, number_of_funcs, then u32 func_offsets[n] (bit0 = eval context). Flags 0x100 = `JERRY_SNAPSHOT_FOUR_BYTE_CPOINTER`, 0x101 = that plus `HAS_REGEX_LITERAL` (`jerryscript/jerry-core/api/jerry-snapshot.h:49-55`) [C] | `*.js` (all JS is compiled; **no plain-text JS in any sample** [C]) |
 | `PLB\0` | binary layout (widget tree: ids, `bindtap`/`bindtouch` handler names, image paths, font paths, rects, colors) [C] Calculator@14188 | `pages/<p>/<p>.pld`, `panels/*.pld` |
-| `PGF\0` | image in PGF (compressed GPU format) [C] | `images/*.png`, `card_bg_images/*.png` |
+| `PGF\0` | image in PGF (header and pixel formats in section 7.1) [C] | `images/*.png`, `card_bg_images/*.png` |
 | `\x89PNG` | plain PNG [C] Calculator@21828 (24x18 RGBA). [I] PNG is accepted as-is. | 1 in Calculator, 1 in launcher |
 | `{` | `app.json`, re-serialised by the packer (313 B in the prc vs 368 B on disk; `tag` on one line) [C] Calculator@788 | `app.json` |
 | `<?xml` | font description `<body><default .../><face family=..><url>internal://fonts#X.ttfb</url>…` [C] Calculator@63428 | `values/fonts.xml` |
@@ -180,6 +203,36 @@ Runtime references come without extension in places (`require('modules/calcOpera
 [C] The on-disk icon `apps/com.realthread.Calculator/calculator_l.png` (4544 B) is PGF, not PNG, and is
 byte-identical to the container blob `images/calculator_l.png` (Calculator@41948). `app.json` `icon` names the
 on-disk copy next to app.prc; `setting.icon` (`images/calculator.png`) names an in-container path.
+
+### 7.1 PGF image (from run 10 session A, re-verified 2026-11-01)
+
+```
+"PGF\0" | 16 x 00 | u32 n_frames (=1) @20 | u32 frame_off (=28) @24
+frame @28: u16 w | u16 h | u16 stride | u8 fmt | u8 lz4
+           [u16 ncolors   if fmt in (4, 6)]
+           u32 raw_size                       (= stride*h + 4*ncolors)
+           [u32 lz4_size  if lz4 = 1]
+           data: LZ4 *block* (no frame header) if lz4, else raw. raw = pixels (stride*h), then the palette
+stride = align16(w) * bytes-per-pixel
+```
+
+[C] All 558 distinct PGF blobs in the four containers parse this way, with 1 frame at 28. 471 are LZ4 and all of
+them decompress to `raw_size`. Every `raw_size` equals `stride*h + 4*ncolors`. Checked with
+`pld_tool.pgf_decode`.
+[C] Formats: **fmt 6** (539) = 8-bit index + ARGB palette with alpha; **fmt 1** (12) = 32-bit pixels, byte order
+B,G,R,A; **fmt 4** (7) = 8-bit index whose palette is all opaque [C run 10]. None is ETC2, even though the device
+reports an etc2 image format [C run 10].
+[C] fmt-1 colour is **premultiplied**: no colour byte exceeds alpha in any of the 12 fmt-1 blobs
+(`pld_tool.py --selftest`). Run 10 found the same over the palettes of all PGFs.
+[C] The one uncompressed fmt-1 blob (Timer `images/sure_butn.png`, 280x80, stride 1152, 92 200 B) re-encodes
+byte-exact with `pld_tool.pgf_argb8888()`. `pld_tool.icon_pgf()` turns a PNG into such a PGF. It is optional:
+`app_build` still ships a real PNG icon, and that PNG rendered on the watch. Whether the firmware draws a PGF
+we built is untested on the device [?].
+
+Resource URLs [C, string literals in Timer and launcher]: package files are named as `internal://<mount>#<path>`,
+for example `internal://system.apps#com.realthread.Timer/app.prc`, `internal://widgets#panels/customPanels.prc`,
+`internal://fonts#HONORSansCondenseddigit-Regular.ttf`, `internal://download#simulation/apps/app.prc` (launcher).
+Inside an app, images are named by their package path (`images/timer2_butn_start.png`).
 
 `snapinfo` example: `app.js: JRRY v17 flags=0x100 FOUR_BYTE_CPOINTER lit_table_offset=416 funcs=1 size=720`.
 The literal table is `[u16 len][utf8]` padded to 2 bytes, or 8-byte doubles, interleaved
@@ -228,6 +281,13 @@ fonts/<name>.ttf            bundled font (launcher)                           [I
 | Timer | **35 / 36** | `19cd817a` (PGF, len 33, between `images/timer1_ico.png` and `images/timer2_butn_start.png`) |
 | launcher | **372 / 645** (JS 55/59, PLB 77/77, PGF 236/504) | 273, mostly images; list with `prc_tool.py list` |
 | customPanels | **19 / 26** | 7 images |
+
+[C] The run-10 session-A dictionary (`known_names()` in `origin/cloud/run10:scripts/prc_tool.py`, 635 names) names
+**more**: launcher **569/645**, customPanels **20/26** (Calculator 28, Timer 35, the same as here). It has **0
+conflicts** with this file's `KNOWN_NAMES`, and it is a superset of them on all four files. Loaded into this
+`prc_tool`, it passes `check_conventions` (hash, field4 length and sort order) on all four with **0 violations**
+(checked 2026-11-01). It has not been merged into `KNOWN_NAMES` yet, so `prc_tool.py list` still shows 372 for the
+launcher.
 
 Name recovery: candidate strings from every non-image blob and the SDK modules, combined with directory and
 extension variants (`SCRATCH/A/crack2.py`, `crack3.py`), 2-3-word camelCase combos (`combo.py`, `w3.py`, `w4.py`)
@@ -355,6 +415,8 @@ subdirectories as overrides. [I] Mirror the firmware apps for maximum fidelity: 
 
 - [?] The real spelling of the pool names (`res/…`, `values-en-US`) is only confirmed by length.
 - [?] The re-sort question for single-file locale overrides (section 5).
-- [?] PGF and PLB internal formats are out of scope here; see the API/layout docs of run 10.
+- [?] PGF: section 7.1 has the container. It is still open whether fmt 4 and fmt 6 differ in anything besides
+  palette alpha, and whether the firmware draws a PGF we built. PLB: see `docs/watch-app-api.md` section 5 and
+  `scripts/pld_tool.py`.
 - [?] 4 Calculator, 1 Timer, 7 panels and 273 launcher names are still unknown. They are all images except 4
   launcher JS files.
