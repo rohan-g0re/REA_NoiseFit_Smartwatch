@@ -99,10 +99,10 @@ wire framing are locked by `cli:selftest` vectors.
 ### Usage
 ```
 # grab a known-good built-in app (all three files) to learn the real formats:
-python scripts/dfuture_client.py --ble AA:BB:CC:DD:EE:FF pull /system/apps/com.realthread.Calculator            # lists the dir
-python scripts/dfuture_client.py --ble AA:BB:CC:DD:EE:FF pull /system/apps/com.realthread.Calculator/app.json app.json
-python scripts/dfuture_client.py --ble AA:BB:CC:DD:EE:FF pull /system/apps/com.realthread.Calculator/app.prc  app.prc
-python scripts/dfuture_client.py --ble AA:BB:CC:DD:EE:FF pull /system/apps/com.realthread.Calculator/Calculator_l.png icon.png
+python scripts/dfuture_client.py --ble pull AA:BB:CC:DD:EE:FF /system/apps/com.realthread.Calculator            # lists the dir
+python scripts/dfuture_client.py --ble pull AA:BB:CC:DD:EE:FF /system/apps/com.realthread.Calculator/app.json app.json
+python scripts/dfuture_client.py --ble pull AA:BB:CC:DD:EE:FF /system/apps/com.realthread.Calculator/app.prc  app.prc
+python scripts/dfuture_client.py --ble pull AA:BB:CC:DD:EE:FF /system/apps/com.realthread.Calculator/Calculator_l.png icon.png
 ```
 The watch stores the three files **unpacked**, so this retrieves the true `app.json` schema and the real `app.prc`
 bytes directly — the fastest path to confirming §0's `[?]` rows.
