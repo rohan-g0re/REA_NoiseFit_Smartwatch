@@ -27,7 +27,7 @@ inside try/catch; missing payload fields render as `--`.
 | `pages/dayDetail/dayDetail.js` + `.layout.json` | one day: weekday title, Today badge (last row), big token number, date, "% of the week" + bar |
 | `values/strings.json` | `{"app_name": "Claude Usage"}` → `values/strings.bin` |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
-| `test_harness.py` | stdlib jerry harness (below); not packaged. 126 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, days/dayDetail pages and navigation |
+| `test_harness.py` | stdlib jerry harness (below); not packaged. 127 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, days/dayDetail pages and navigation |
 
 Payload field names used, all from `scripts/usage_payload.py:169-188`: `v, ts, day, act, today.{tok,sess,cost_cents},
 week.{tok,days}, month.tok, model`, plus the v1 additions `week.pct` (int 0-100 or null), `sess.pct` (5-hour session
@@ -304,10 +304,10 @@ names known 9/9 in all 3 locales. Harness: **HARNESS PASS, 81 checks**. Not yet 
 ## Built artifact (interactive week/day pages, 2026-11-01)
 
 `python -I -X utf8 scripts/app_build.py samples/claude_usage --jerry-snapshot <jerry17_build/jerry-snapshot.cmd>` ->
-`out/com.claude.usage.prc` (= `out/app.prc`): sha1 `59499f18ba6bb7a665061c3ccb5d1e2e197ae34c`, 38984 B; 7 snapshots
-(`app.js` 3102 B, `modules/usageFmt.js` 2938 B, `modules/usageStore.js` 6160 B, `pages/main/main.js` 7732 B,
-`pages/days/days.js` 3770 B, `pages/dayDetail/dayDetail.js` 3722 B, `service/usageService.js` 2616 B) and 3 layouts
+`out/com.claude.usage.prc` (= `out/app.prc`): sha1 `f64fd7556cb83402eebcf605e2daad42b2bec05f`, 39068 B; 7 snapshots
+(`app.js` 3102 B, `modules/usageFmt.js` 2938 B, `modules/usageStore.js` 6160 B, `pages/main/main.js` 7774 B,
+`pages/days/days.js` 3812 B, `pages/dayDetail/dayDetail.js` 3722 B, `service/usageService.js` 2616 B) and 3 layouts
 (`main.pld` 2419 B, `days.pld` 2809 B, `dayDetail.pld` 1155 B); `prc_tool list`: names known 14/14 in all 3 locales.
-Harness: **HARNESS PASS, 126 checks** (45 new: notification pct/Days parser, usageFmt helpers, weekly-limit row, tap
+Harness: **HARNESS PASS, 127 checks** (46 new: notification pct/Days parser, week.psrc budget "~83%", usageFmt helpers, weekly-limit row, tap
 -> navigateTo, days rows/bars/taps/back/empty/redraw, detail index sources/badge/share/back). Not yet installed on
 the watch.

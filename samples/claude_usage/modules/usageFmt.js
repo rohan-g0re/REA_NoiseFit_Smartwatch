@@ -5,7 +5,8 @@
 //
 // Payload fields read (scripts/usage_payload.py, payload v1): ts, day (YYYYMMDD of "today"), today.tok, week.tok,
 // week.days (7 ints oldest -> today), week.day0 (YYYYMMDD of days[0]; absent -> day - 6), week.pct (0..100 or
-// null = unknown), week.resets (unix secs or null), sess.pct (5-hour session %, int or null).
+// null = unknown), week.psrc ('api' | 'budget' = estimate, shown as '~42%'), week.resets (unix secs or null),
+// sess.pct (5-hour session %, int or null).
 (function () {
   var KEY = 'claude.usage.last';
   var DASH = '--';

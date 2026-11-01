@@ -186,7 +186,8 @@
     }
     // weekly limit (week.pct) as "WEEK 42%" + a filled bar; 5-hour session % (sess.pct) as a small line
     pct = clampPct(w.pct);
-    out.lbl_week = show({ value: 'WEEK ' + (pct === null ? DASH : pct + '%'),
+    // week.psrc 'budget' = estimate from a configured token budget -> '~83%' (docs/claude-app-design.md 2)
+    out.lbl_week = show({ value: 'WEEK ' + (pct === null ? DASH : (w.psrc === 'budget' ? '~' : '') + pct + '%'),
                           foreground: pct !== null && pct >= 90 ? C_AMBER : numCol });
     out.trk_week = show({});
     fw = pct === null ? 0 : Math.round(TRK_W * pct / 100);

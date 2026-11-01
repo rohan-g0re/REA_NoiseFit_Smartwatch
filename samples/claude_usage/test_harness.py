@@ -715,6 +715,11 @@ def main(argv):
             and sd["fill_week"].get("hide") is True)
     p = json.loads(q(P2)); p["week"]["pct"] = None
     h.check("main pct null -> 'WEEK --'", screen(p, label="pctnull")["lbl_week"].get("value") == "WEEK --")
+    p = json.loads(q(P2)); p["week"]["pct"] = 83; p["week"]["psrc"] = "budget"
+    rc, ev = h.run(cu, lifecycle + "PAGES['pages/days/days'].onLoad({});\n", store=stored(p), label="psrc")
+    h.check("week.psrc 'budget' -> main 'WEEK ~83%', days footer '7d 1.3B - WEEK ~83%'",
+            last_setdata(ev)["lbl_week"].get("value") == "WEEK ~83%"
+            and last_setdata(ev, "SETDATA_DAYS")["lbl_week"].get("value") == "7d 1.3B - WEEK ~83%")
     rc, ev = h.run(cu, lifecycle, label="emptypct")
     sd = last_setdata(ev)
     h.check("main empty: week row and tap area hidden",
