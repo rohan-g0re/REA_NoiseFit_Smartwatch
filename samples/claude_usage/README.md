@@ -32,7 +32,7 @@ inside try/catch; missing payload fields render as `--`.
 | `values/strings.json` | `{"app_name": "Claude"}` → `values/strings.bin` (launcher name "Claude"; id stays `com.claude.usage`) |
 | `images/claude_l.png`, `images/claude_s.png` | launcher icon (100x100 RGBA PNG = the Calculator icon's PGF size 0x64 x 0x64: orange #D97757 rounded square, white 8-ray tapered starburst) and the 36x36 header mark `img_logo` on the main page; both made by `tools/make_icon.py` (Pillow, drawn at 4x, LANCZOS downsample; `tools/` is not packaged) |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
-| `test_harness.py` | stdlib jerry harness (below); not packaged. 173 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, days/dayDetail pages and navigation, chat store/routing, btlink cycle with a fake `bluetooth` module (fallback re-open, busy, failures), chat/chatDetail pages, CHAT entry |
+| `test_harness.py` | stdlib jerry harness (below); not packaged. 223 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, compact phone line (partial update, merge, rendering), days/dayDetail pages and navigation, chat store/routing incl. Shortcuts "Show Notification" shapes, raw notification ring, btlink cycle with a fake `bluetooth` module (fallback re-open, busy, failures), chat/chatDetail pages (debug footer), CHAT entry |
 
 Payload field names used, all from `scripts/usage_payload.py:169-188`: `v, ts, day, act, today.{tok,sess,cost_cents},
 week.{tok,days}, month.tok, model`, plus the v1 additions `week.pct` (int 0-100 or null), `sess.pct` (5-hour session
@@ -188,6 +188,56 @@ dashboard with no laptop and no sideloaded phone app.
   strictly newer than the stored payload's (`'not newer'` otherwise), so a re-delivered notification is a no-op; the
   page redraws via its storage onChange. PC pushes are now stored with `src:'push'`.
 
+### Compact phone line (iOS Shortcut "Claude Usage (phone)", partial update)
+
+The iPhone can ask the plan-usage endpoint itself (docs/ios-usage-shortcut.md) but has no token counts, so it posts a
+single line under the title `Claude usage` (<= 60 chars; `--` = unknown, `5h NN%` may be a number):
+
+```
+Today -- | 7d 89% | 5h -- | resets Sun 16:59
+```
+
+* **Regex** (modules/usageStore.js `RE_COMPACT`, searched in `title + "\n" + text_content`, case-sensitive,
+  whitespace-tolerant; the `| 5h ..` segment may be missing):
+  `\bToday\s+--\s*\|\s*7d\s+(\d{1,3}%|--)(?:\s*\|\s*5h\s+(\d{1,3}%|--))?\s*\|\s*resets\s+((?:[A-Z][a-z]{2}\s+)?\d{1,2}:\d{2}|--)(?![0-9])`
+  Group 1 -> `week.pct`, group 2 -> `sess.pct` (`--` or missing -> `null`), group 3 -> `week.resets_txt`
+  (`--` -> `null`). Percentages are clamped to 0..100. A text that does not match (e.g. `7d 89` without `%`, no
+  `resets`, `1000%`) is ignored (`unparsed`); a title of exactly `You` / `Claude` (chat) is never read as compact.
+* **Partial update** (`handleNotification` tries the full gist text first, then the compact line): the stored payload
+  is copied and only `week.pct`, `week.psrc` (`'api'`, removed when the % is unknown), `week.resets_txt`,
+  `week.resets` (next occurrence of that weekday + time in watch local time, unix secs; `null` when unknown) and
+  `sess.pct` change. `ts` = `arrived_time` (or watch now), `src: 'notif-compact'`, `s` = first text line, and
+  `tts` = the ts of the token data that was kept. Everything else (`today.*`, `week.tok/sess/days/day0`, `month`,
+  `day`, `act`, `model`) stays as it was, so `day` does not advance and the new-day rule still applies to the token
+  numbers. Nothing stored yet -> a minimal payload `{v:1, act:0, today:{tok:0}, week:{tok:0, ...}, partial:1}`.
+  Accepted only when `arrived_time` is strictly newer than the stored `ts` (a re-delivered line is `not newer`).
+* **Ordering against PC pushes**: a push is compared with `tts` (not the phone's ts) when the stored payload is
+  `notif-compact`, so the watch-clock ts of a phone line never makes the next PC push `older ts`. Any full payload
+  (push or gist notification) replaces the compact one entirely.
+* **Display** (`pages/main`): `WEEK 89%` (amber >= 90) and the bar as usual; `week.resets_txt` sits right of the
+  WEEK label in `lbl_sess` when there is no 5-hour %, otherwise it is appended to the footer
+  (`phone 5m ago - Sun 16:59`). The footer says `phone <age>` for a compact payload; number dimming and the live dot
+  follow the age of the kept token data (`tts`). With `partial: 1` the big number, `SESS` and `7 DAYS` show `--`
+  and the caption reads `no token data`. `pages/days` shows `no daily data` (no `week.days`) and `7d -- - WEEK 89%`.
+
+### Shortcuts title shapes and the raw notification log
+
+What ANCS/NoiseFit hands over for a Shortcuts "Show Notification" is unconfirmed: iOS showed the banner with the app
+line "Show Notification", then the title, then the body, so the watch may get `title: "Show Notification"` (or
+`Shortcuts`, or empty) with our title as the first text line. Both handlers therefore treat an event as **generic**
+when its title is empty / `Shortcuts` / `Show Notification` / `com.apple.shortcuts` or its sender is `Shortcuts` /
+`com.apple.shortcuts`. For a generic event a first text line that repeats the app name is skipped, and the next line
+acts as the title: `Claude usage...` -> usage parser (full or compact) and never chat; `You` / `You: q` / `You q` ->
+chat `you`; `Claude` / `Claude: a` -> chat `claude` (marker removed from the text). Titles that start with `Claude`
+but are not exactly `Claude` (e.g. the shortcut name `Claude Watch`) still mean `claude`, unless the first text line
+is only a marker (`You`, `You:`, `Claude`), which wins. Other apps' notifications are untouched.
+
+Every event a listener receives (service or page fallback, `usageStore.listenNotifications`) is first appended,
+**before any matching**, to systemStorage `claude.notif.raw`: a JSON array of the last 3
+`{sender, title, text (first 120 chars), arrived_time}`, newest last. `pages/chat` shows the newest one as a two-line
+debug footer (`lbl_dbg1` `last: <title> | <sender>`, `lbl_dbg2` the text head with newlines as ` / `, 38 chars each,
+16 px), so the owner can read on the wrist what actually arrived.
+
 Open [?]: whether a `/user/apps` app may load `system.notification`; whether a second `onNotification` replaces the
 launcher's listener (then the watch's own message centre stops getting notifications while ours is registered;
 use the off switch); which `sender` tag a Shortcuts notification gets (irrelevant to us, we match on text) and
@@ -223,10 +273,11 @@ Classic radio off and on again.
   `pages/chat/chat.js` + `.layout.json`, `pages/chatDetail/chatDetail.js` + `.layout.json`. The service and the main
   page's fallback listener call `chatStore.handleAny` (and fall back to `usageStore.handleNotification` when the
   module is missing).
-* **Routing** (in this order): (1) `usageStore.handleNotification` runs unchanged; any result except `unparsed` /
+* **Routing** (in this order): (1) `usageStore.handleNotification` runs first; any result except `unparsed` /
   `not claude` means the notification was a usage one, and it stays on that path. (2) Title trimmed and lowercased:
-  exactly `you` -> `who: you`; starts with `claude` and is not `claude usage` -> `who: claude`. (3) When the title is
-  empty or `shortcuts` [?], a body that starts with `You:` / `Claude:` routes the same way, with the prefix removed.
+  exactly `you` -> `who: you`, exactly `claude` -> `who: claude`, `claude usage` -> not chat. (3) Generic events
+  (empty / `Shortcuts` / `Show Notification` title or a Shortcuts sender) use the first text line as the title (see
+  "Shortcuts title shapes" above). (4) Any other title starting with `claude` -> `who: claude`.
   Results: `chat you`, `chat claude`, `dup`, `empty`, `store failed`, `not chat`. An unparsable `Claude usage`
   notification is ignored.
 * **Keys**: `claude.chat` = JSON array, oldest first, at most **40** `{t: secs, who: "you"|"claude", text}`. `t` is

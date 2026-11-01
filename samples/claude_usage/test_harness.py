@@ -17,6 +17,7 @@ success(205).
     python -I samples/claude_usage/test_harness.py [--jerry-bin DIR] [-v]
 Exit 0 = all checks pass, 1 = a check failed, 2 = jerry binaries missing.
 """
+import calendar
 import json
 import os
 import subprocess
@@ -660,6 +661,155 @@ def main(argv):
             sd.get("lbl_week", {}).get("value") == "WEEK 42%" and sdd.get("lbl_tok_3", {}).get("value") == "558M"
             and sdd.get("lbl_day_6", {}).get("value") == "Sun 01 *", q([sd.get("lbl_week"), sdd.get("lbl_tok_3")]))
 
+    # 12b. compact phone line (iOS Shortcut "Claude Usage (phone)", docs/ios-usage-shortcut.md 4): partial update
+    utc = lambda y, mo, d, hh, mi: calendar.timegm((y, mo, d, hh, mi, 0, 0, 0, 0))
+    SUN1659 = utc(2026, 11, 1, 16, 59)
+    CEV = {"sender": "Shortcuts", "title": "Claude usage", "text_content": "Today -- | 7d 89% | 5h -- | resets Sun 16:59",
+           "arrived_time": NOW - 20}
+    csamples = [
+        ("doc example (5h --)", CEV, {"wk": 89, "s5": None, "rt": "Sun 16:59", "ts": NOW - 20,
+                                      "s": "Today -- | 7d 89% | 5h -- | resets Sun 16:59"}),
+        ("with 5h 12%", dict(CEV, text_content="Today -- | 7d 41% | 5h 12% | resets Wed 09:05"),
+         {"wk": 41, "s5": 12, "rt": "Wed 09:05", "ts": NOW - 20, "s": "Today -- | 7d 41% | 5h 12% | resets Wed 09:05"}),
+        ("without the 5h segment", dict(CEV, text_content="Today -- | 7d 7% | resets 16:59"),
+         {"wk": 7, "rt": "16:59", "ts": NOW - 20, "s": "Today -- | 7d 7% | resets 16:59"}),
+        ("all unknown '--'", dict(CEV, text_content="Today -- | 7d -- | 5h -- | resets --"),
+         {"wk": None, "s5": None, "rt": None, "ts": NOW - 20, "s": "Today -- | 7d -- | 5h -- | resets --"}),
+        ("worst case 100% / 100%", dict(CEV, text_content="Today -- | 7d 100% | 5h 100% | resets Wed 23:59"),
+         {"wk": 100, "s5": 100, "rt": "Wed 23:59", "ts": NOW - 20,
+          "s": "Today -- | 7d 100% | 5h 100% | resets Wed 23:59"}),
+        ("999% clamps to 100, extra spaces", dict(CEV, text_content="Today  --  |  7d 999%  |  5h 3%  |  resets  Sun  7:05"),
+         {"wk": 100, "s5": 3, "rt": "Sun 7:05", "ts": NOW - 20,
+          "s": "Today  --  |  7d 999%  |  5h 3%  |  resets  Sun  7:05"}),
+        ("body with 'Claude usage' header line, generic title", dict(CEV, title="Show Notification",
+         text_content="Claude usage\nToday -- | 7d 89% | 5h -- | resets Sun 16:59"),
+         {"wk": 89, "s5": None, "rt": "Sun 16:59", "ts": NOW - 20, "s": "Claude usage"}),
+        ("malformed: '7d 89' without %", dict(CEV, text_content="Today -- | 7d 89 | 5h -- | resets Sun 16:59"), None),
+        ("malformed: no resets", dict(CEV, text_content="Today -- | 7d 89% | 5h --"), None),
+        ("malformed: 4-digit %", dict(CEV, text_content="Today -- | 7d 1000% | 5h -- | resets Sun 16:59"), None),
+        ("malformed: resets 16:599", dict(CEV, text_content="Today -- | 7d 89% | 5h -- | resets 16:599"), None),
+        ("chat title 'Claude' is never compact", dict(CEV, title="Claude"), None),
+    ]
+    drv = "var S = MODS['modules/usageStore'];\n"
+    for i, (_, cev, _) in enumerate(csamples):
+        drv += "OUT('C%d', S.parseCompact(%s, %d));\n" % (i, q(cev), NOW)
+    drv += ("OUT('RS', [S.nextResets('Sun 16:59', %d), S.nextResets('16:59', %d), S.nextResets('Sun 00:10', %d), "
+            "S.nextResets('Sat 23:00', %d), S.nextResets('Sun 00:37', %d), S.nextResets('Xyz 10:00', %d), "
+            "S.nextResets('25:00', %d), S.nextResets('--', %d)]);\n" % ((NOW,) * 8))
+    drv += "OUT('RE', String(S.RE_COMPACT.source));\n"
+    rc, ev = h.run(cu, drv, app=False, label="cparse")
+    for i, (name, _, want) in enumerate(csamples):
+        got = final(ev, "C%d" % i)
+        h.check("compact parse: %s" % name, got == want, "" if got == want else q(got))
+    h.check("compact nextResets: next Sun 16:59 / today 16:59 / passed -> +7 d / Sat / this minute / bad -> null",
+            final(ev, "RS") == [SUN1659, SUN1659, utc(2026, 11, 8, 0, 10), utc(2026, 11, 7, 23, 0),
+                                utc(2026, 11, 1, 0, 37), None, None, None], q(final(ev, "RS")))
+    print("    RE_COMPACT = /%s/" % final(ev, "RE"))
+
+    WANT_MIN = {"v": 1, "ts": NOW - 20, "act": 0, "today": {"tok": 0},
+                "week": {"tok": 0, "pct": 89, "psrc": "api", "resets_txt": "Sun 16:59", "resets": SUN1659},
+                "partial": 1, "sess": {"pct": None}, "src": "notif-compact",
+                "s": "Today -- | 7d 89% | 5h -- | resets Sun 16:59"}
+    rc, ev = h.run(cu, "var S = MODS['modules/usageStore'];\nOUT('H1', S.handleNotification(%s));\n"
+                   "OUT('H2', S.handleNotification(%s));\nOUT('H3', S.handleNotification(%s));\n"
+                   % (q(CEV), q(CEV), q(dict(CEV, text_content="Today -- | 7d 89 | resets --", arrived_time=NOW))),
+                   app=False, label="cnone")
+    rec = json.loads((final(ev, "STORE") or {}).get(KEY, "null") or "null")
+    h.check("compact, nothing stored: minimal payload (tok 0 + partial 1), week 89 api, resets, sess null",
+            final(ev, "H1") == "ok" and rec == {"rx": NOW, "p": WANT_MIN}, q(rec))
+    h.check("compact: same arrived_time again -> 'not newer'; malformed -> 'unparsed', storage kept",
+            final(ev, "H2") == "not newer" and final(ev, "H3") == "unparsed" and rec["p"]["ts"] == NOW - 20)
+
+    c12 = dict(CEV, text_content="Today -- | 7d 91% | 5h 12% | resets Sun 16:59", arrived_time=NOW - 10)
+    rc, ev = h.run(cu, "var S = MODS['modules/usageStore'];\nOUT('H1', S.handleNotification(%s));\n"
+                   "OUT('P1', S.loadStored().p);\nOUT('H2', S.handleNotification(%s));\nOUT('P2', S.loadStored().p);\n"
+                   % (q(CEV), q(c12)), store=stored(PAYLOAD), app=False, label="cmerge")
+    p1 = final(ev, "P1") or {}
+    p2 = final(ev, "P2") or {}
+    keep = dict(PAYLOAD)
+    h.check("compact merge over a PC payload: today/week.tok/sess/days/month/day/act/model kept, tts = old ts",
+            p1.get("today") == PAYLOAD["today"] and p1["week"]["tok"] == PAYLOAD["week"]["tok"]
+            and p1["week"]["days"] == PAYLOAD["week"]["days"] and p1["week"]["sess"] == 6
+            and p1.get("month") == PAYLOAD["month"] and p1.get("day") == DAY and p1.get("act") == 1
+            and p1.get("model") == "fable-5.1" and p1.get("tts") == PAYLOAD["ts"] and "partial" not in p1, q(p1))
+    h.check("compact merge: ts = arrived, src notif-compact, week.pct 89 psrc api, resets_txt + resets, sess.pct null",
+            final(ev, "H1") == "ok" and p1["ts"] == NOW - 20 and p1["src"] == "notif-compact"
+            and p1["week"]["pct"] == 89 and p1["week"]["psrc"] == "api" and p1["week"]["resets_txt"] == "Sun 16:59"
+            and p1["week"]["resets"] == SUN1659 and p1["sess"] == {"pct": None}, q(p1))
+    h.check("compact merge twice: 91% / 5h 12%, tts stays the PC payload's ts, token fields still kept",
+            final(ev, "H2") == "ok" and p2["week"]["pct"] == 91 and p2["sess"]["pct"] == 12
+            and p2["tts"] == PAYLOAD["ts"] and p2["ts"] == NOW - 10 and p2["today"] == keep["today"], q(p2))
+    p2m = json.loads(q(p2))
+    rc, ev = h.run(cu, lifecycle + "deliver(%s);\nOUT('A', A.lastResult);\n" % q(wire(dict(PAYLOAD, ts=NOW - 60))),
+                   store=stored(p2m), label="cpush")
+    rec = json.loads((final(ev, "STORE") or {}).get(KEY, "null") or "null")
+    h.check("PC push after a compact update: compared with tts (not the phone ts) -> accepted, full payload back",
+            rec["p"] == dict(PAYLOAD, ts=NOW - 60, src="push") and last_setdata(ev)["lbl_footer"].get("value")
+            == "updated 1m ago - fable-5.1", q(rec["p"].get("src")))
+    rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire(dict(PAYLOAD, ts=PAYLOAD["ts"] - 1))),
+                   store=stored(p2m), label="cpushold")
+    h.check("PC push older than the kept token data (tts) -> still 'older ts', storage unchanged",
+            final(ev, "STORE") == stored(p2m))
+    rc, ev = h.run(cu, "var S = MODS['modules/usageStore'];\nOUT('H', S.handleNotification(%s));\nOUT('P', S.loadStored().p);\n"
+                   % q(dict(EV_A, arrived_time=NOW)), store=stored(p2m), app=False, label="cfull")
+    h.check("full gist notification after a compact one -> replaces it (src notif, no tts/resets_txt)",
+            final(ev, "H") == "ok" and (final(ev, "P") or {}).get("src") == "notif" and "tts" not in (final(ev, "P") or {}))
+
+    # rendering
+    sd = screen(WANT_MIN, label="cpage")
+    h.check("main, compact only: 'WEEK 89%', big '--', 'no token data', 7 DAYS '--', resets 'Sun 16:59' at right",
+            sd["lbl_week"].get("value") == "WEEK 89%" and sd["lbl_big"].get("value") == "--"
+            and sd["lbl_caption"].get("value") == "no token data" and sd["lbl_t2_value"].get("value") == "--"
+            and sd["lbl_t1_value"].get("value") == "--" and sd["lbl_sess"].get("value") == "Sun 16:59"
+            and sd["bar_0"].get("hide") is True and sd["dot_live"].get("hide") is True,
+            q([sd.get("lbl_week"), sd.get("lbl_big"), sd.get("lbl_sess")]))
+    h.check("main, compact only: footer 'phone just now' (no 'PC offline', no model)",
+            sd["lbl_footer"].get("value") == "phone just now", q(sd.get("lbl_footer")))
+    sd = screen(dict(WANT_MIN, week={"tok": 0, "pct": None, "resets_txt": None, "resets": None}, sess={"pct": None}),
+                label="cpageunk")
+    h.check("main, compact all '--': 'WEEK --', fill hidden, lbl_sess hidden, no crash",
+            sd["lbl_week"].get("value") == "WEEK --" and sd["fill_week"].get("hide") is True
+            and sd["lbl_sess"].get("hide") is True)
+    sd = screen(dict(WANT_MIN, week={"tok": 0, "pct": 100, "psrc": "api"}), label="cpage100")
+    h.check("main, compact 100%: 'WEEK 100%' amber, full bar, no resets field -> lbl_sess hidden",
+            sd["lbl_week"].get("value") == "WEEK 100%" and sd["lbl_week"].get("foreground") == 0xffe0a040
+            and sd["fill_week"]["rect"]["width"] == 330 and sd["lbl_sess"].get("hide") is True)
+    sd = screen(p2m, now=NOW + 300, label="cpagemerge")
+    h.check("main, compact merged over PC data: tokens 154M kept, 'WEEK 91%', '5h 12%', footer 'phone 5m ago - Sun 16:59'",
+            sd["lbl_big"].get("value") == "154M" and sd["lbl_week"].get("value") == "WEEK 91%"
+            and sd["lbl_sess"].get("value") == "5h 12%" and sd["lbl_footer"].get("value") == "phone 5m ago - Sun 16:59"
+            and sd["bar_3"].get("visible") is True and sd["lbl_big"].get("foreground") == 0xffffffff,
+            q([sd.get("lbl_big"), sd.get("lbl_footer")]))
+    sd = screen(dict(p2m, tts=NOW - 5 * 3600), label="cpagestale")
+    h.check("main, compact over 5 h old tokens: numbers dimmed, live dot off, footer still 'phone ..'",
+            sd["lbl_big"].get("foreground") == 0xff9a9a9a and sd["dot_live"].get("hide") is True
+            and sd["lbl_footer"].get("value").startswith("phone "), q(sd.get("lbl_footer")))
+    sd = screen(dict(p2m, day=DAY - 1), label="cpagenewday")
+    h.check("main, compact keeps the token day: new day -> big '--', 'no data today - last 154M'",
+            sd["lbl_big"].get("value") == "--" and sd["lbl_caption"].get("value") == "no data today - last 154M")
+    rc, ev = h.run(cu, lifecycle + "PAGES['pages/days/days'].onLoad({});\nPAGES['pages/dayDetail/dayDetail'].onLoad({index: 6});\n",
+                   store=stored(WANT_MIN), label="cdays")
+    sdd = last_setdata(ev, "SETDATA_DAYS")
+    sdt = last_setdata(ev, "SETDATA_DETAIL")
+    h.check("days page, compact only: 'no daily data', footer '7d -- - WEEK 89%'; day detail 'no daily data'",
+            sdd["lbl_empty"].get("value") == "no daily data" and sdd["lbl_week"].get("value") == "7d -- - WEEK 89%"
+            and sdd["row_0"].get("hide") is True and sdt["lbl_empty"].get("value") == "no daily data" and rc == 0,
+            q([sdd.get("lbl_week"), sdt.get("lbl_empty")]))
+    rc, ev = h.run(cu, lifecycle + "PAGES['pages/days/days'].onLoad({});\n", store=stored(p2m), label="cdays2")
+    sdd = last_setdata(ev, "SETDATA_DAYS")
+    h.check("days page, compact merged: rows from the kept days, footer '7d 1.3B - WEEK 91%'",
+            sdd["lbl_tok_3"].get("value") == "558M" and sdd["lbl_week"].get("value") == "7d 1.3B - WEEK 91%",
+            q(sdd.get("lbl_week")))
+    rc, ev = h.run(cu, "SVC.onCreate();\nnotify(%s);\nOUT('R', SVC.state.notifResult);\n" % q(CEV),
+                   app=False, service=True, label="csvc")
+    h.check("compact through the service + chat routing: usage 'ok', nothing in the chat thread",
+            final(ev, "R") == "ok" and "claude.chat" not in (final(ev, "STORE") or {}))
+    rc, ev = h.run(cu, lifecycle + "runTimeouts();\nnotify(%s);\n" % q(CEV), store=stored(PAYLOAD),
+                   svc_mode="silent", label="clive")
+    sd = last_setdata(ev)
+    h.check("compact via the page listener redraws: 'WEEK 89%' with 154M kept",
+            sd["lbl_week"].get("value") == "WEEK 89%" and sd["lbl_big"].get("value") == "154M")
+
     # 13. modules/usageFmt.js helpers (day formatting, pct, rows)
     rc, ev = h.run(cu, "var F = MODS['modules/usageFmt'];\n"
                    "OUT('PCT', [F.clampPct(42), F.clampPct(99.5), F.clampPct(101), F.clampPct(-1), F.clampPct(null), "
@@ -932,6 +1082,72 @@ def main(argv):
     h.check("route without chatStore: usage path still works, You ignored ('not claude')",
             final(ev, "R") == "ok" and final(ev, "R2") == "not claude" and CK not in (final(ev, "STORE") or {}))
 
+    # 17b. defensive routing of Shortcuts "Show Notification" shapes (ANCS title may be the app name) + raw ring
+    COMPACT = "Today -- | 7d 89% | 5h -- | resets Sun 16:59"
+    shapes = [
+        ("sender com.apple.shortcuts, title 'Show Notification', text 'You\\n..' -> you",
+         {"sender": "com.apple.shortcuts", "title": "Show Notification", "text_content": "You\nWhat is 2+2?",
+          "arrived_time": NOW - 50}, "chat you", ("you", "What is 2+2?")),
+        ("title 'Show Notification', text 'Claude\\n..' -> claude",
+         {"sender": "", "title": "Show Notification", "text_content": "Claude\nFour.", "arrived_time": NOW - 49},
+         "chat claude", ("claude", "Four.")),
+        ("title 'Shortcuts', text 'Claude Usage\\n<compact>' -> usage",
+         {"title": "Shortcuts", "text_content": "Claude Usage\n" + COMPACT, "arrived_time": NOW - 48}, "ok", None),
+        ("sender Shortcuts, title 'Claude Watch', 'You\\nhello' -> you",
+         {"sender": "Shortcuts", "title": "Claude Watch", "text_content": "You\nhello", "arrived_time": NOW - 47},
+         "chat you", ("you", "hello")),
+        ("title 'Claude Watch' (not Shortcuts), 'You:' line alone -> you",
+         {"sender": "other", "title": "Claude Watch", "text_content": "You:\nhow far is the moon",
+          "arrived_time": NOW - 46}, "chat you", ("you", "how far is the moon")),
+        ("title 'Claude Watch' (not Shortcuts), 'You can ..' -> claude (strict marker)",
+         {"sender": "other", "title": "Claude Watch", "text_content": "You can try again.", "arrived_time": NOW - 45},
+         "chat claude", ("claude", "You can try again.")),
+        ("'Show Notification' repeated as first text line, then 'You: hi there'",
+         {"title": "Show Notification", "text_content": "Show Notification\nYou: hi there", "arrived_time": NOW - 44},
+         "chat you", ("you", "hi there")),
+        ("empty title, sender Shortcuts, one line 'You what time is it'",
+         {"sender": "Shortcuts", "title": "", "text_content": "You what time is it", "arrived_time": NOW - 43},
+         "chat you", ("you", "what time is it")),
+        ("'Show Notification' + 'Claude usage' + full gist -> usage",
+         {"title": "Show Notification", "text_content": "Claude usage\n" + GIST, "arrived_time": NOW - 42}, "ok", None),
+        ("Mail 'You have mail' -> not chat",
+         {"sender": "com.apple.mobilemail", "title": "Mail", "text_content": "You have mail", "arrived_time": NOW - 41},
+         "not chat", None),
+        ("'Show Notification' + 'Claude usage' + error text -> not chat (usage line, unparsed)",
+         {"title": "Show Notification", "text_content": "Claude usage\nPhone token error: x", "arrived_time": NOW - 40},
+         "not chat", None),
+    ]
+    drv = "SVC.onCreate();\n"
+    for i, (_, sev, _, _) in enumerate(shapes):
+        drv += "notify(%s);\nOUT('R%d', SVC.state.notifResult);\n" % (q(sev), i)
+    rc, ev = h.run(cu, drv, app=False, service=True, label="shapes")
+    lst = chat_of(ev)
+    want_chat = [c for _, _, _, c in shapes if c]
+    for i, (name, _, want, _) in enumerate(shapes):
+        h.check("shape: %s" % name, final(ev, "R%d" % i) == want, q(final(ev, "R%d" % i)))
+    h.check("shapes: thread holds exactly the chat shapes, markers stripped",
+            [(m["who"], m["text"]) for m in lst] == want_chat, q([(m["who"], m["text"]) for m in lst]))
+    rawl = json.loads((final(ev, "STORE") or {}).get("claude.notif.raw", "null") or "null")
+    h.check("raw ring claude.notif.raw: last 3 events {sender, title, text, arrived_time}, newest last",
+            rawl == [{"sender": "", "title": "Show Notification", "text": "Claude usage\n" + GIST,
+                      "arrived_time": NOW - 42},
+                     {"sender": "com.apple.mobilemail", "title": "Mail", "text": "You have mail", "arrived_time": NOW - 41},
+                     {"sender": "", "title": "Show Notification", "text": "Claude usage\nPhone token error: x",
+                      "arrived_time": NOW - 40}], q(rawl))
+    rc, ev = h.run(cu, "SVC.onCreate();\nnotify(%s);\nnotify('not json');\n"
+                   % q({"title": "You", "text_content": "y" * 300, "arrived_time": NOW}),
+                   app=False, service=True, label="rawcut")
+    tags = [(t, v[0] if t == "SETITEM" else None) for t, v in ev]
+    rawl = json.loads((final(ev, "STORE") or {}).get("claude.notif.raw", "null") or "null") or []
+    h.check("raw ring: written BEFORE matching (raw setItem precedes the chat setItem), text cut to 120, sender ''",
+            tags.index(("SETITEM", "claude.notif.raw")) < tags.index(("SETITEM", CK)) and len(rawl) == 2
+            and rawl[0] == {"sender": "", "title": "You", "text": "y" * 120, "arrived_time": NOW}
+            and rawl[1] == {"sender": "", "title": "", "text": "not json", "arrived_time": None}, q(rawl))
+    rc, ev = h.run(cu, lifecycle + "runTimeouts();\nnotify(%s);\n" % q(EV_YOU), svc_mode="silent", label="rawpage")
+    rawl = json.loads((final(ev, "STORE") or {}).get("claude.notif.raw", "null") or "null") or []
+    h.check("raw ring from the main page's fallback listener too",
+            len(rawl) == 1 and rawl[0]["title"] == " You " and rawl[0]["sender"] == "Shortcuts")
+
     # btlink with a fake require('bluetooth'): close/open recorded, getLinkState scripted
     FAKE_BT = r"""
 var BT_LOG = [], BT_LINK = 1, BT_POWER = 1, BT_LIS = [], BT_FAIL = {}, BT_AUTOLINK = true, BT_STICKY = false;
@@ -1109,6 +1325,31 @@ MODS.bluetooth = {
     h.check("chat page fallback listener (no service): Claude notification stored, listener dropped on hide",
             final(ev, "PR") == "chat claude" and final(ev, "NL2") == 0
             and chat_of(ev) == [{"t": NOW - 10, "who": "claude", "text": "Sunny, 21 C."}], q(final(ev, "PR")))
+
+    # debug footer: newest raw notification
+    RAWK = "claude.notif.raw"
+    rc, ev = h.run(cu, chat_life, label="chatdbgnone")
+    sd = last_setdata(ev, "SETDATA_CHAT")
+    h.check("chat debug footer: no raw notification -> 'last notif: none', line 2 hidden",
+            sd.get("lbl_dbg1", {}).get("value") == "last notif: none" and sd.get("lbl_dbg2", {}).get("hide") is True)
+    raw_seed = [{"sender": "x", "title": "old", "text": "old", "arrived_time": NOW - 99},
+                {"sender": "com.apple.shortcuts", "title": "Show Notification",
+                 "text": "Claude Usage\nToday -- | 7d 89% | 5h -- | resets Sun 16:59", "arrived_time": NOW - 5}]
+    rc, ev = h.run(cu, chat_life + "runTimeouts();\nOUT('M', 1);\nnotify(%s);\n"
+                   % q({"sender": "Shortcuts", "title": "Show Notification", "text_content": "You\nWhat is 2+2?",
+                        "arrived_time": NOW}),
+                   store={RAWK: q(raw_seed)}, svc_mode="silent", label="chatdbg")
+    tags = [t for t, _ in ev]
+    s1 = last_setdata(ev[:tags.index("M")], "SETDATA_CHAT")
+    s2 = last_setdata(ev, "SETDATA_CHAT")
+    h.check("chat debug footer: 'last: <title> | <sender>' / text head with ' / ' for newlines (38 chars)",
+            s1.get("lbl_dbg1", {}).get("value") == "last: Show Notification | com.apple.shortcuts"[:38]
+            and s1.get("lbl_dbg2", {}).get("value") == ("Claude Usage / " + COMPACT)[:38].rstrip(),
+            q([s1.get("lbl_dbg1"), s1.get("lbl_dbg2")]))
+    h.check("chat debug footer: a new notification (page listener) redraws it; 'You' line routed to the thread",
+            s2.get("lbl_dbg1", {}).get("value") == "last: Show Notification | Shortcuts"
+            and s2.get("lbl_dbg2", {}).get("value") == "You / What is 2+2?"
+            and chat_of(ev) == [{"t": NOW, "who": "you", "text": "What is 2+2?"}], q([s2.get("lbl_dbg1"), chat_of(ev)]))
 
     # main CHAT entry
     rc, ev = h.run(cu, lifecycle + "P.onChatTap({type: 'tap'});\n", label="mainchat")

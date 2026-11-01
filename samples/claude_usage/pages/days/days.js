@@ -68,7 +68,7 @@
     if (rec) {
       p = rec.p;
       pct = F ? F.clampPct(p.week.pct) : null;
-      foot = '7d ' + (F ? F.human(p.week.tok) : '--') + ' - WEEK ' +
+      foot = '7d ' + ((F && p.partial !== 1) ? F.human(p.week.tok) : '--') + ' - WEEK ' +
              (pct === null ? '--' : (p.week.psrc === 'budget' ? '~' : '') + pct + '%');
     }
     out.lbl_week = rec ? { visible: true, value: foot, foreground: (pct !== null && pct >= 90) ? C_AMBER : C_SECONDARY }

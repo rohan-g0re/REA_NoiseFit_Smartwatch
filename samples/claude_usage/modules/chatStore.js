@@ -16,9 +16,13 @@
 // Routing (handleAny, used by the service's and the pages' notification callbacks):
 //   1. usageStore.handleNotification(ev, ctx) first, unchanged (the "Claude usage" numbers path).  Any result other
 //      than 'unparsed' / 'not claude' means it was a usage notification (stored or not newer) -> returned as is.
-//   2. otherwise by title (trimmed, case-insensitive): exactly 'you' -> who=you; starts with 'claude' and is not
-//      'claude usage' -> who=claude.  Fallback when the title is empty or 'shortcuts' [?]: a body starting with
-//      'You:' / 'Claude:' routes the same way with that prefix removed.
+//   2. otherwise by title (trimmed, case-insensitive): exactly 'you' -> who=you; exactly 'claude' -> who=claude;
+//      'claude usage' -> not chat.  Generic events -- title empty / 'Shortcuts' / 'Show Notification' /
+//      'com.apple.shortcuts', or sender 'Shortcuts' / 'com.apple.shortcuts' (ANCS may carry the app name as title and
+//      our title as the first text line [?]) -- use the first text line (after a line repeating the app name) as the
+//      title: 'Claude usage...' -> not chat (usage), 'You' / 'You: q' / 'You q' -> you, 'Claude' / 'Claude: a' -> claude,
+//      with that marker removed from the text.  Other titles starting with 'claude' ('Claude Watch', ...) -> claude,
+//      unless the first text line is exactly a marker line ('You', 'Claude', 'You:'), which then wins.
 //   Returns the usage result, or 'chat you' / 'chat claude', 'dup', 'empty', 'store failed', 'not chat'.
 (function () {
   var KEY = 'claude.chat';
@@ -112,22 +116,48 @@
     return ev;
   }
 
+  var GENERIC_TITLES = ['', 'shortcuts', 'show notification', 'com.apple.shortcuts'];
+  var SHORTCUT_SENDERS = ['shortcuts', 'com.apple.shortcuts', 'show notification'];
+
+  function norm(s) {
+    return trim(s).replace(/\s+/g, ' ').toLowerCase();
+  }
+
+  // first text line as a title marker -> {kind: 'usage'|'you'|'claude', rest} or null.  strict: the line must be only
+  // the marker (optionally followed by ':'); loose: 'You: q', 'You - q', 'You q' also count.
+  function marker(line, strict) {
+    var m;
+    if (/^\s*claude\s*usage\b/i.test(line)) { return { kind: 'usage', rest: '' }; }
+    m = strict ? /^\s*(you|claude)\s*:?\s*$/i.exec(line) : /^\s*(you|claude)(?:\s*[:\-]\s*|\s+|$)/i.exec(line);
+    if (!m) { return null; }
+    return { kind: m[1].toLowerCase(), rest: line.slice(m[0].length) };
+  }
+
   // Event -> {who, text} or null (title rules above; the usage check is handleAny's job).
   function classify(ev) {
-    var title, body, m;
+    var title, body, lines, generic, mk, rest;
     ev = notifEvent(ev);
     if (!ev) { return null; }
-    title = trim(ev.title).toLowerCase();
+    title = norm(ev.title);
     body = str(ev.text_content);
     if (title === 'you') { return { who: 'you', text: body }; }
-    if (/^claude/.test(title)) {
-      if (title.replace(/\s+/g, ' ') === 'claude usage') { return null; }
-      return { who: 'claude', text: body };
+    if (title === 'claude') { return { who: 'claude', text: body }; }
+    if (title === 'claude usage') { return null; }
+    generic = GENERIC_TITLES.indexOf(title) >= 0 || SHORTCUT_SENDERS.indexOf(norm(ev.sender)) >= 0;
+    if (generic || /^claude/.test(title)) {
+      lines = body.replace(/\r\n|\r/g, '\n').split('\n');
+      while (lines.length && trim(lines[0]) === '') { lines.shift(); }
+      if (lines.length > 1 && generic && GENERIC_TITLES.indexOf(norm(lines[0])) >= 0) { lines.shift(); }
+      mk = lines.length ? marker(lines[0], !generic) : null;
+      if (mk && mk.kind === 'usage') { return null; }
+      if (mk) {
+        rest = trim(mk.rest);
+        lines.shift();
+        if (rest !== '') { lines.unshift(rest); }
+        return { who: mk.kind, text: lines.join('\n') };
+      }
     }
-    if (title === '' || title === 'shortcuts') {
-      m = /^\s*(you|claude)\s*:\s*/i.exec(body);
-      if (m) { return { who: m[1].toLowerCase(), text: body.slice(m[0].length) }; }
-    }
+    if (/^claude/.test(title)) { return { who: 'claude', text: body }; }
     return null;
   }
 
@@ -247,6 +277,7 @@
     getState: getState,
     setState: setState,
     classify: classify,
+    marker: marker,
     handleChat: handleChat,
     handleAny: handleAny,
     asciify: asciify,

@@ -24,6 +24,9 @@
 // Notifications: the service routes them (chatStore.handleAny); while this page is shown and the service heartbeat
 // says it is not listening, the page registers its own listener after NOTIF_CHECK_MS (same rule as the main page)
 // and drops it in onHide/onExit.  Back: btn_back or swipe right -> pm.navigateBack().
+// Debug footer: lbl_dbg1 'last: <title> | <sender>' and lbl_dbg2 '<text head>' (newlines shown as ' / ') of the newest
+// entry of systemStorage 'claude.notif.raw' (written by modules/usageStore's listener wrapper before any matching), so
+// the owner can read on the wrist what ANCS actually delivered.
 (function () {
   var DETAIL_URL = 'pages/chatDetail/chatDetail';
   var HEARTBEAT_KEY = 'claude.usage.svc';
@@ -43,6 +46,8 @@
   var C_YOU = 0xffc8c8c8;
   var C_CLAUDE = 0xffffffff;
   var OV_IDS = ['ov_bg', 'lbl_ov1', 'lbl_ov2', 'lbl_ov3', 'lbl_ov4', 'lbl_ov5', 'btn_ov'];
+  var RAW_KEY = 'claude.notif.raw';
+  var DBG_W = 38;                         // chars per 330 px line at 16 px [?]
 
   var touch = null, transitions = null, C = null, BT = null;
   try { touch = require('touch'); } catch (e) { touch = null; }
@@ -84,10 +89,41 @@
 
   function hide() { return { hide: true }; }
 
+  function s1(x) {
+    if (x === undefined || x === null) { return ''; }
+    try { return String(x); } catch (e) { return ''; }
+  }
+
+  function ascii(s) {
+    try { if (C && typeof C.asciify === 'function') { return C.asciify(s); } } catch (e) {}
+    return s;
+  }
+
+  // newest raw notification {sender, title, text, arrived_time} from RAW_KEY, or null
+  function lastRaw() {
+    var raw, arr;
+    try { raw = systemStorage.getItem(RAW_KEY); } catch (e) { return null; }
+    if (typeof raw !== 'string' || raw === '' || raw === 'undefined') { return null; }
+    try { arr = JSON.parse(raw); } catch (e2) { return null; }
+    if (!(arr instanceof Array) || !arr.length || !arr[arr.length - 1] || typeof arr[arr.length - 1] !== 'object') {
+      return null;
+    }
+    return arr[arr.length - 1];
+  }
+
+  // raw entry -> the two debug footer lines
+  function dbgText(r) {
+    var a, b;
+    if (!r || typeof r !== 'object') { return ['last notif: none', '']; }
+    a = 'last: ' + ascii(s1(r.title)).replace(/\s+/g, ' ') + ' | ' + ascii(s1(r.sender)).replace(/\s+/g, ' ');
+    b = ascii(s1(r.text)).replace(/^\s+|\s+$/g, '').replace(/\s*(\r\n|\r|\n)\s*/g, ' / ').replace(/[ \t]+/g, ' ');
+    return [a.slice(0, DBG_W).replace(/\s+$/, ''), b.slice(0, DBG_W).replace(/\s+$/, '')];
+  }
+
   // Pure: thread + state + scroll offset + link/cycle results + clock -> {bag, lineMsg, offset}.
   // lineMsg[i] = index (in msgs) of the message shown on line i, -1 for an empty line.  Exported for tests.
-  function view(msgs, st, offset, link, cyc, nowS) {
-    var out = {}, flat = [], total, maxOff, off, start, i, k, ln, lineMsg = [], pi, ct, ph;
+  function view(msgs, st, offset, link, cyc, nowS, raw) {
+    var out = {}, flat = [], total, maxOff, off, start, i, k, ln, lineMsg = [], pi, ct, ph, dt;
     if (C) { try { flat = C.flatten(msgs, WRAP, PER_MSG); } catch (e) { flat = []; } }
     total = flat.length;
     maxOff = total > N_LINES ? total - N_LINES : 0;
@@ -135,6 +171,9 @@
       ph = 'answered ' + C.hhmm(st.t);
     }
     out.lbl_phase = ph ? { visible: true, value: ph } : hide();
+    dt = dbgText(raw);
+    out.lbl_dbg1 = { visible: true, value: dt[0] };
+    out.lbl_dbg2 = dt[1] ? { visible: true, value: dt[1] } : hide();
     if (pi.listening) {
       ct = cycleText(pi.busy ? null : cyc);
       out.ov_bg = { visible: true };
@@ -193,6 +232,7 @@
     navT: 0,
     askT: 0,
     view: view,
+    dbgText: dbgText,
     linkText: linkText,
     phaseInfo: phaseInfo,
     onLoad: function (o) {
@@ -241,16 +281,19 @@
       }
       this.ticker = null;
     },
-    // systemStorage.onChange({key, callback}) per key; a new message jumps back to the newest lines
+    // systemStorage.onChange({key, callback}) per key; a new message jumps back to the newest lines; a new raw
+    // notification redraws the debug footer
     watchStore: function () {
-      var that = this, ws = [], w1, w2;
+      var that = this, ws = [], w1, w2, w3;
       if (this.watches || !C) { return; }
       w1 = { key: C.KEY, callback: function (e) { try { that.offset = 0; that.refresh(); } catch (x) {} } };
       w2 = { key: C.STATE_KEY, callback: function (e) { try { that.refresh(); } catch (x) {} } };
+      w3 = { key: RAW_KEY, callback: function (e) { try { that.refresh(); } catch (x) {} } };
       try {
         if (typeof systemStorage.onChange === 'function') {
           systemStorage.onChange(w1); ws.push(w1);
           systemStorage.onChange(w2); ws.push(w2);
+          systemStorage.onChange(w3); ws.push(w3);
         }
       } catch (e2) {}
       this.watches = ws.length ? ws : null;
@@ -293,7 +336,7 @@
       var msgs = [], st = { phase: 'idle', t: 0, busy: 0 }, r, bag, id, one;
       try {
         if (C) { msgs = C.load(); st = C.getState(); }
-        r = view(msgs, st, this.offset, this.link, this.cyc, nowSecs());
+        r = view(msgs, st, this.offset, this.link, this.cyc, nowSecs(), lastRaw());
       } catch (e) {
         try { console.log('claude.usage: chat view failed ' + e); } catch (e1) {}
         return;

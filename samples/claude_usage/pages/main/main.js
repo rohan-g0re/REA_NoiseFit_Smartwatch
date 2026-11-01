@@ -15,6 +15,11 @@
 // Chat: the CHAT pill at the bottom (chat_bg + lbl_chat, transparent btn_chat, bindtap onChatTap) opens pages/chat/chat
 // the same way; it is shown in every state (also while waiting for the PC).  The page's fallback notification
 // listener routes through modules/chatStore.handleAny (usage first, unchanged; then 'You' / 'Claude' -> chat thread).
+// Phone partial update (src 'notif-compact', modules/usageStore mergeCompact): p.ts = when the phone line arrived,
+// p.tts = ts of the token data kept from the previous payload (absent with partial:1 = no token data at all).  Token
+// numbers / live dot / dimming follow the token age (tts); the footer reads 'phone 5m ago' from p.ts.  partial:1 ->
+// big number, 7 DAYS and SESS show '--' (caption 'no token data').  week.resets_txt ('Sun 16:59') is shown in lbl_sess
+// (right of the WEEK label) when there is no 5h %, otherwise appended to the footer.
 (function () {
   var KEY = 'claude.usage.last';
   var HEARTBEAT_KEY = 'claude.usage.svc';
@@ -120,7 +125,7 @@
   // Pure function: stored record + watch clock -> {widgetId: props}.  Exported on the page for tests.
   function view(rec, nowMs) {
     var out = {}, i, p, t, w, age, now, clockOk, d, watchDay, fresh, stale, late, newDay, numCol, cap, foot;
-    var days, max, h, ok, v3, l3, pct, spct, fw;
+    var days, max, h, ok, v3, l3, pct, spct, fw, compact, partial, tAge, tFresh, tStale, rt;
     out.chat_bg = show({}); out.lbl_chat = show({}); out.btn_chat = show({});   // chat entry: always available
     if (!rec) {
       for (i = 0; i < DATA_IDS.length; i++) { out[DATA_IDS[i]] = { hide: true }; }
@@ -140,23 +145,34 @@
     stale = clockOk && age >= STALE_S;
     watchDay = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
     newDay = clockOk && isInt(p.day) && watchDay !== p.day;
-    numCol = stale ? C_SECONDARY : C_PRIMARY;
+    compact = p.src === 'notif-compact';
+    partial = p.partial === 1;
+    // token data age: a phone partial update keeps older token numbers (p.tts)
+    tAge = (compact && isInt(p.tts) && clockOk) ? now - p.tts : age;
+    if (tAge < 0) { tAge = 0; }
+    tFresh = tAge < FRESH_S;
+    tStale = clockOk && tAge >= STALE_S;
+    numCol = tStale ? C_SECONDARY : C_PRIMARY;
 
     out.lbl_wait = { hide: true };
     out.lbl_wait2 = { hide: true };
     out.lbl_header = show({ value: 'CLAUDE' + SEP + 'TODAY' });
-    out.dot_live = (fresh && p.act === 1) ? { visible: true } : { hide: true };
+    out.dot_live = (tFresh && !partial && p.act === 1) ? { visible: true } : { hide: true };
 
-    cap = newDay ? 'no data today' + SEP + 'last ' + human(t.tok) : 'tokens today';
+    if (partial) {
+      cap = 'no token data';
+    } else {
+      cap = newDay ? 'no data today' + SEP + 'last ' + human(t.tok) : 'tokens today';
+    }
     if (isInt(p.v) && p.v > 1) { cap = cap + SEP + 'update app'; }
-    out.lbl_big = show({ value: newDay ? DASH : human(t.tok), foreground: numCol });
+    out.lbl_big = show({ value: (newDay || partial) ? DASH : human(t.tok), foreground: numCol });
     out.lbl_caption = show({ value: cap });
 
     out.tile_1 = show({}); out.tile_2 = show({}); out.tile_3 = show({});
     out.lbl_t1_label = show({ value: 'SESS' });
     out.lbl_t1_value = show({ value: isInt(t.sess) ? String(t.sess) : DASH, foreground: numCol });
     out.lbl_t2_label = show({ value: '7 DAYS' });
-    out.lbl_t2_value = show({ value: human(w.tok), foreground: numCol });
+    out.lbl_t2_value = show({ value: partial ? DASH : human(w.tok), foreground: numCol });
     if (isInt(t.cost_cents)) {
       l3 = 'COST'; v3 = money(t.cost_cents);
     } else {
@@ -184,6 +200,8 @@
 
     if (!clockOk) {
       foot = 'updated ' + DASH;
+    } else if (compact) {
+      foot = 'phone ' + ageText(age);
     } else if (stale) {
       foot = 'PC offline' + SEP + ageText(age);
     } else {
@@ -198,11 +216,17 @@
     fw = pct === null ? 0 : Math.round(TRK_W * pct / 100);
     out.fill_week = fw >= 2 ? show({ rect: { x: TRK_X, y: TRK_Y, width: fw, height: TRK_H } }) : { hide: true };
     spct = isObj(p.sess) ? clampPct(p.sess.pct) : null;
-    out.lbl_sess = spct === null ? { hide: true } : show({ value: '5h ' + spct + '%' });
+    rt = (typeof w.resets_txt === 'string' && w.resets_txt.length > 0) ? w.resets_txt.slice(0, 12) : null;
+    if (spct !== null) {
+      out.lbl_sess = show({ value: '5h ' + spct + '%' });
+      if (rt !== null) { foot = foot + SEP + rt; }
+    } else {
+      out.lbl_sess = rt === null ? { hide: true } : show({ value: rt });
+    }
     out.lbl_go = show({});
     out.btn_week = show({});
 
-    if (clockOk && !stale && typeof p.model === 'string' && p.model.length > 0) { foot = foot + SEP + p.model.slice(0, 16); }
+    if (clockOk && !stale && !compact && typeof p.model === 'string' && p.model.length > 0) { foot = foot + SEP + p.model.slice(0, 16); }
     out.lbl_footer = show({ value: foot, foreground: (late || stale) ? C_AMBER : C_SECONDARY });
     return out;
   }
