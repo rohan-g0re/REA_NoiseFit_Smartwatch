@@ -33,7 +33,7 @@ the watch hands the app this **JSON text**:
 | Intent | **30001 = `USAGE_UPDATE`**, PC → watch. It is a project-private value, not in NoiseFit's `MsgIntentEnum` (§7.5 has no 30001), and an intent is only ever read by the app it is addressed to |
 | Reserved | 30002 = `USAGE_REQUEST`, watch → PC "please refresh". Not implemented on the PC yet; do not depend on it |
 | taskId | `-1` = fire-and-forget (the default). With `push_usage_watch.py --want-reply`, a positive taskId is sent and the PC waits 6 s for the app to answer (§4.4) |
-| Size | about 300 bytes of payload, about 380 bytes of wire text. Always a single chunk (chunk = block_size − 196 = 19 811 at the live block_size of 20 007). Hard ceiling 2 048 bytes |
+| Size | about 400 bytes of payload, about 490 bytes of wire text. Always a single chunk (chunk = block_size − 196 = 19 811 at the live block_size of 20 007). Hard ceiling 2 048 bytes |
 | Delivery ack | the firmware answers the PC with 205 once it has accepted the message. That is the PC's only success signal unless `--want-reply` is used |
 
 **Unknown `[?]`:** what the firmware does with a message for an app that is not running (drop it, queue it, or start
@@ -44,13 +44,15 @@ close the app, run a push, open the app, and see whether it shows the new `ts`.
 
 ## 2. Payload schema v1
 
-Real example (from `python -I scripts/usage_payload.py --print`, 2026-10-31):
+Real example (from `python -I scripts/usage_payload.py --print`, 2026-11-01):
 
 ```json
-{"v":1,"ts":1793486103,"day":20261031,"act":1,
- "today":{"tok":154459232,"in":3694,"out":622050,"cache":153833488,"sess":1},
- "week":{"tok":1265148338,"sess":6,"days":[0,0,500352195,558208590,14475017,37653304,154459232]},
- "month":{"tok":4353325709},"model":"fable-5.1","s":"Today 154M tok 1s | 7d 1.3B"}
+{"v":1,"ts":1793536684,"day":20261101,"act":1,
+ "today":{"tok":15956435,"in":254,"out":97194,"cache":15858987,"sess":1},
+ "week":{"tok":1356760407,"sess":6,"days":[0,500352195,558208590,14475017,37653304,230114866,15956435],
+         "day0":20261026,"pct":83,"resets":1793566799,"psrc":"api"},
+ "sess":{"pct":null,"resets":null},
+ "month":{"tok":15956435},"model":"opus-5.5","s":"Today 16M tok 1s | 7d 1.4B 83%"}
 ```
 
 | Key | Type | Meaning |
@@ -67,7 +69,13 @@ Real example (from `python -I scripts/usage_payload.py --print`, 2026-10-31):
 | `today.cost_cents` | int, **optional** | estimated USD cents today. Present only when the PC runs with `--prices FILE`. Absent = hide the cost |
 | `week.tok` | int | tokens over the last 7 local days, today included |
 | `week.sess` | int | distinct sessions over the last 7 days |
-| `week.days` | int[7], **optional** | per-day tokens, **oldest first, last element = today**. `sum(days) == week.tok` |
+| `week.days` | int[7], **optional** | per-day tokens, exactly 7 ints, **oldest first, `days[6]` = today** (`== today.tok`). `sum(days) == week.tok` |
+| `week.day0` | int, **optional** | local `YYYYMMDD` of `days[0]`; always `day − 6` (calendar days). Absent in older payloads: derive it as `day − 6` |
+| `week.pct` | int 0..100 or `null` | **% of the weekly plan limit used**, the same number as Claude Code `/usage` "Current week (all models): N% used" (§2.2). `null` = unknown: show `—` |
+| `week.resets` | int or `null` | unix seconds (UTC) when the weekly window resets; `null` when unknown or when `psrc` is `budget` |
+| `week.psrc` | str, **optional** | where `week.pct` came from: `api` (the usage endpoint, at most 3 h old) or `budget` (estimate from a configured token budget; show it as `~83%`). Present only when `week.pct` is not `null` |
+| `sess.pct` | int 0..100 or `null` | % of the 5-hour session limit used (`/usage` "Current session"). Usually `null` on the owner's Max plan: the server reports no open 5-hour window |
+| `sess.resets` | int or `null` | unix seconds when the 5-hour window resets |
 | `month.tok` | int | calendar month to date (local) |
 | `model` | str ≤ 16 | top model by tokens today (else this week), shortened: `opus-5.5`, `fable-5.1`, `sonnet-4.5`; `?` if none |
 | `s` | str ≤ 40 | one-line plain-text summary, for a minimal or fallback display |
@@ -92,6 +100,62 @@ Rules for the app:
 | value/divisor ≥ 100 | integer, truncated | `154M`, `622k` |
 
 Cost: `cost_cents` → `$` + cents/100 with 2 decimals below $100 (`$2.94`), integer dollars from $100 up (`$143`).
+
+Percent: `week.pct` / `sess.pct` → `N%` (`83%`); `null` → `—`; `psrc == "budget"` → `~N%`.
+
+### 2.2 Where the percentages come from (`scripts/claude_limits.py`)
+
+The PC asks the same endpoint the Claude Code CLI uses for `/usage` and its status line (found in the installed
+CLI bundle `@anthropic-ai/claude-code` 2.1.299, `bin/claude.exe`):
+
+```
+GET https://api.anthropic.com/api/oauth/usage
+Authorization: Bearer <claudeAiOauth.accessToken from ~/.claude/.credentials.json>
+anthropic-beta: oauth-2025-04-20
+-> {"five_hour": null | {"utilization": 37.0, "resets_at": "<ISO 8601>"},
+    "seven_day": {"utilization": 83.0, "resets_at": "2026-11-01T20:59:59.547596+00:00"},
+    "limits": [{"kind": "weekly_all", "percent": 83, "resets_at": "..."}, ...], ...}
+```
+
+`week.pct = floor(seven_day.utilization)` and `sess.pct = floor(five_hour.utilization)`, clamped to 0..100 (the CLI
+prints `Math.floor(utilization)% used`); `limits[]` rows `weekly_all` / `session` fill a null window. The result is
+cached for 120 s (`~/.rea_watch_limits.json`, no secrets) and a cached answer up to 3 h old is reused when the call
+fails. The token is never refreshed, logged or published. When it has expired (Claude Code not run for a while) or
+the call fails, the fallback is a configured weekly token budget (`--weekly-budget TOKENS`, env
+`REA_WATCH_WEEKLY_BUDGET`, or `~/.rea_watch_config.json` `{"weekly_budget": N}`):
+`week.pct = round(100 * week.tok / budget)`, `psrc = "budget"`. With neither, `week.pct` is `null`.
+
+### 2.3 Notification text (`usage.txt` in the gist, read by the iOS notification path)
+
+`scripts/publish_usage.py` writes 5 lines (`\n`-separated, trailing newline). The watch app's notification
+listener may receive them joined by newlines or by spaces, with a prefix such as `Claude usage` or `CLAUDE:`, so
+match each line's pattern anywhere in the text rather than by line number:
+
+```
+Today 17.7M tok / 1 sess
+7d 1.4B tok / 6 sess / 83%
+Out 104k today
+Active: yes
+Days 0 500M 558M 14.5M 37.7M 230M 17.7M
+```
+
+`N` below is a §2.1 number: `\d+(?:\.\d+)?[kMB]?` (value = number × 1e3 / 1e6 / 1e9). Exact formats:
+
+| Line | Python format | Regex (case-sensitive as written) | Maps to |
+|---|---|---|---|
+| 1 | `Today %s tok / %d sess` | `Today (N) tok / (\d+) sess` | `today.tok`, `today.sess` (required) |
+| 2 | `7d %s tok / %d sess` + `" / %d%%"` only when the weekly % is known | `7d (N) tok / (\d+) sess(?: / (\d{1,3})%)?` | `week.tok`, `week.sess` (required), `week.pct` (optional; absent = `null`) |
+| 3 | `Out %s today` | `Out (N) today` | `today.out` |
+| 4 | `Active: yes` / `Active: no` | `Active: (yes\|no)` | `act` |
+| 5 | `Days` + 7 × `" %s"` | `Days((?: N){7})` | `week.days`, oldest → today; `week.day0 = day − 6` |
+
+Line 5 example decodes to `[0, 500e6, 558e6, 14.5e6, 37.7e6, 230e6, 17.7e6]`. These are rounded display values
+(§2.1 precision), so the rebuilt `week.days` do not sum exactly to `week.tok`; draw bars from them, but show
+`week.tok` from line 2. `sess.pct` and `week.resets` are not in the text (BLE payload and `usage.json` only).
+
+`usage.json` in the gist carries the same new fields as the payload, under its own names:
+`last_7d.days`, `last_7d.day0`, `last_7d.pct`, `last_7d.resets`, `last_7d.pct_src` (`api` / `budget` / `null`)
+and `session_5h.pct`, `session_5h.resets`. `usage.ics` is unchanged (no % and no Days line).
 
 ---
 
