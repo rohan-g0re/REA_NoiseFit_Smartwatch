@@ -39,7 +39,7 @@ Percentages are rounded and clamped to 0..100 on the watch; null/absent -> `--`.
 `lbl_header`, `dot_live` (12x12 accent panel), `lbl_big` (80 px), `lbl_caption`, `tile_1..3` (#161616 panels),
 `lbl_t{1,2,3}_label` / `lbl_t{1,2,3}_value`, `bar_0..bar_6` (36 px panels; `bar_6` = today, accent; height is set at
 runtime with `rect:{x,y,width,height}`), `lbl_d0..lbl_d6` (weekday initials), `lbl_footer`, `lbl_wait`, `lbl_wait2`,
-`lbl_week` ("WEEK 42%" / "WEEK --", amber at >= 90 %), `lbl_sess` ("5h 12%", hidden when `sess.pct` is absent),
+`lbl_week` ("WEEK 42%", "WEEK ~83%" for `psrc` budget, "WEEK --"; amber >= 90 %), `lbl_sess` ("5h 12%", hidden when `sess.pct` is absent),
 `trk_week` (330x14 track at 40,302), `fill_week` (accent, width = round(330 * pct / 100), hidden below 2 px), `lbl_go`
 (">" hint), `btn_week` (transparent button 24,258 362x174 over the week row and bars, `bindtap: onWeekTap`).
 
