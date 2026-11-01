@@ -5,9 +5,14 @@
 // service/usageService.js, or by app.js's foreground fallback; both through modules/usageStore.js).
 // Redraws on systemStorage.onChange({key: KEY, callback}) (native form, docs/sdk-modules.md 3.1) so a push the
 // background service stored while this page is open shows up at once; offChange(same object) in onExit.
+// Phone notifications (second source, modules/usageStore.js): the service listens; while this page is shown and the
+// service's heartbeat (systemStorage 'claude.usage.svc' .n) says it is not listening, the page registers its own
+// require('system.notification').onNotification listener after NOTIF_CHECK_MS and always drops it in onHide/onExit.
 // Widget ids are those of main.layout.json; every update goes through this.setData({<id>: {props}}).
 (function () {
   var KEY = 'claude.usage.last';
+  var HEARTBEAT_KEY = 'claude.usage.svc';
+  var NOTIF_CHECK_MS = 1500;
   var TICK_MS = 60000;                    // age text is minute-granular; timer runs only while shown (design 3)
   var DASH = '--';                        // ASCII stand-ins for the design's em dash / middle dot: defaultFont
   var SEP = ' - ';                        // glyph coverage for U+2014 / U+00B7 is unverified
@@ -165,6 +170,9 @@
   Page({
     ticker: null,
     storeWatch: null,
+    notifH: null,
+    notifCheck: null,
+    notifResult: '',
     lastView: null,
     lastShown: null,
     view: view,
@@ -179,12 +187,21 @@
       this.refresh();
       this.stopTicker();
       try { this.ticker = setInterval(function () { that.refresh(); }, TICK_MS); } catch (e) { this.ticker = null; }
+      this.stopNotifCheck();
+      try {
+        this.notifCheck = setTimeout(function () {
+          that.notifCheck = null;
+          if (!that.serviceListening()) { that.listenNotif(); }
+        }, NOTIF_CHECK_MS);
+      } catch (e2) { this.notifCheck = null; }
     },
     onResume: function () { this.refresh(); },
-    onHide: function () { this.stopTicker(); },
+    onHide: function () { this.stopTicker(); this.stopNotifCheck(); this.unlistenNotif(); },
     onExit: function () {
       this.stopTicker();
       this.unwatchStore();
+      this.stopNotifCheck();
+      this.unlistenNotif();
       try { if (touch) { touch.PageTouchUninit(this); } } catch (e) {}
     },
     // systemStorage.onChange({key, callback}) / offChange(sameObj) [C Timer timing.js +63..75]; e.new_value unused,
@@ -201,6 +218,40 @@
       if (!this.storeWatch) { return; }
       try { systemStorage.offChange(this.storeWatch); } catch (e) {}
       this.storeWatch = null;
+    },
+    // true when the service's heartbeat from this app launch says its notification listener is registered
+    serviceListening: function () {
+      var raw, hb, since = 0, inst = null;
+      try { inst = app.getInstance(); if (inst && typeof inst.launchT === 'number') { since = inst.launchT; } } catch (e) {}
+      try { raw = systemStorage.getItem(HEARTBEAT_KEY); } catch (e1) { return false; }
+      if (typeof raw !== 'string' || raw === '' || raw === 'undefined') { return false; }
+      try { hb = JSON.parse(raw); } catch (e2) { return false; }
+      return isObj(hb) && hb.n === 1 && typeof hb.t === 'number' && hb.t >= since - 5;
+    },
+    listenNotif: function () {
+      var that = this, S = null;
+      if (this.notifH) { return; }
+      try { S = require('modules/usageStore'); } catch (e) { S = null; }
+      if (!S || typeof S.listenNotifications !== 'function') { return; }
+      try {
+        this.notifH = S.listenNotifications(function (ev) {
+          that.notifResult = S.handleNotification(ev, {
+            after: function () { if (!that.storeWatch) { that.refresh(); } }   // onChange redraws otherwise
+          });
+        });
+      } catch (e2) { this.notifH = null; }
+    },
+    unlistenNotif: function () {
+      var S = null;
+      if (!this.notifH) { return; }
+      try { S = require('modules/usageStore'); S.unlistenNotifications(this.notifH); } catch (e) {}
+      this.notifH = null;
+    },
+    stopNotifCheck: function () {
+      if (this.notifCheck !== null && this.notifCheck !== undefined) {
+        try { clearTimeout(this.notifCheck); } catch (e) {}
+      }
+      this.notifCheck = null;
     },
     stopTicker: function () {
       if (this.ticker !== null && this.ticker !== undefined) {

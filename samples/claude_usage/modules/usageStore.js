@@ -1,5 +1,6 @@
-// com.claude.usage modules/usageStore.js -- validation, persistence and reply for PC usage pushes (intent 30001),
-// shared by app.js (foreground fallback) and service/usageService.js (background receiver).
+// com.claude.usage modules/usageStore.js -- validation, persistence and reply for PC usage pushes (intent 30001,
+// stored with src:'push') and the parser for phone notifications starting with "Claude" (src:'notif'), shared by
+// app.js (foreground fallback), pages/main/main.js (notification fallback) and service/usageService.js.
 // ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
 // Loaded with require('modules/usageStore'): app-root relative, the way Calculator's pages/mainWindow/mainWindow.js
@@ -95,6 +96,7 @@
       if (old && p.ts < old.p.ts) { res = 'older ts'; }   // out-of-order: keep the newer state
     }
     if (res === 'ok') {
+      if (p.src === undefined) { p.src = 'push'; }   // data source tag; notifications get 'notif'
       try {
         systemStorage.setItem(KEY, JSON.stringify({ rx: rx, p: p }));
       } catch (e5) {
@@ -116,6 +118,130 @@
     return res;
   }
 
+  // ---------------------------------------------------------------- second source: phone notifications (ANCS)
+  // require('system.notification').onNotification({callback}) hands the callback one event object
+  // {id, sender, title, text_content, arrived_time (secs), msg_type, ...} (docs/ancs-notifications.md 1b) [C launcher].
+  // A notification is ours when title or text_content starts with "Claude" (case-insensitive).  Its text is the gist
+  // text of scripts/publish_usage.py build() (lines joined by "\n"; claude_usage.human() numbers: 199M, 1.3B, 847k):
+  //   Today 199M tok / 1 sess
+  //   7d 1.3B tok / 6 sess
+  //   Out 847k today
+  //   Active: yes
+  // Searched in title + "\n" + text_content, so the lines may also arrive joined by spaces or with a "Claude" prefix.
+  // Required: the Today and 7d token counts (payload v1 needs today.tok and week.tok); the rest is optional.
+  var RE_CLAUDE = /^\s*claude/i;
+  var RE_TODAY = /\btoday[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?\s*tok[a-z]*(?:[\s,\/|;-]*([0-9]+)\s*sess)?/i;
+  var RE_WEEK = /(?:\b7\s*d(?:ays?)?|\bweek)[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?\s*tok[a-z]*(?:[\s,\/|;-]*([0-9]+)\s*sess)?/i;
+  var RE_OUT = /\bout(?:put)?[\s:=-]*([0-9]+(?:\.[0-9]+)?)\s*([kmb])?/i;
+  var RE_ACTIVE = /\bactive[\s:=-]*(yes|no|true|false|on|off|1|0)\b/i;
+  var NOTIF_OFF_KEY = 'claude.usage.notif';     // set to "0" to keep the listener off (launcher-safety switch)
+
+  function str(x) {
+    if (x === undefined || x === null) { return ''; }
+    try { return String(x); } catch (e) { return ''; }
+  }
+
+  // "1.3" + "B" -> 1300000000; "847" + "k" -> 847000; "512" + undefined -> 512.  NaN -> null.
+  function expand(num, suf) {
+    var v = parseFloat(num), s = str(suf).toLowerCase(), m = 1;
+    if (!isFinite(v)) { return null; }
+    if (s === 'k') { m = 1e3; } else if (s === 'm') { m = 1e6; } else if (s === 'b') { m = 1e9; }
+    return Math.round(v * m);
+  }
+
+  function notifEvent(ev) {
+    if (typeof ev === 'string') { try { ev = JSON.parse(ev); } catch (e) { return null; } }
+    if (!ev || typeof ev !== 'object') { return null; }
+    return ev;
+  }
+
+  function isClaudeNotif(ev) {
+    ev = notifEvent(ev);
+    if (!ev) { return false; }
+    return RE_CLAUDE.test(str(ev.title)) || RE_CLAUDE.test(str(ev.text_content));
+  }
+
+  function localDay(secs) {
+    var d = new Date(secs * 1000);
+    return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+  }
+
+  // Event -> payload v1 {v, ts, day, act, today:{tok[, sess][, out]}, week:{tok[, sess]}, s, src:'notif'} or null.
+  function parseNotification(ev, nowS) {
+    var title, body, text, m, p, lines, i, ts, at, v;
+    ev = notifEvent(ev);
+    if (!ev || !isClaudeNotif(ev)) { return null; }
+    title = str(ev.title);
+    body = str(ev.text_content);
+    text = title + '\n' + body;
+    m = RE_TODAY.exec(text);
+    if (!m) { return null; }
+    p = { v: 1, ts: 0, day: 0, act: 0, today: { tok: expand(m[1], m[2]) }, week: { tok: null }, src: 'notif' };
+    if (m[3] !== undefined && m[3] !== '') { p.today.sess = parseInt(m[3], 10); }
+    m = RE_WEEK.exec(text);
+    if (!m) { return null; }
+    p.week.tok = expand(m[1], m[2]);
+    if (m[3] !== undefined && m[3] !== '') { p.week.sess = parseInt(m[3], 10); }
+    m = RE_OUT.exec(text);
+    if (m) { v = expand(m[1], m[2]); if (isInt(v)) { p.today.out = v; } }
+    m = RE_ACTIVE.exec(text);
+    if (m) { v = m[1].toLowerCase(); p.act = (v === 'yes' || v === 'true' || v === 'on' || v === '1') ? 1 : 0; }
+    at = Number(ev.arrived_time);
+    ts = (isFinite(at) && at > 1000000000) ? Math.floor(at) : (isInt(nowS) ? nowS : nowSecs());
+    p.ts = ts;
+    try { p.day = localDay(ts); } catch (e) { delete p.day; }
+    if (!isInt(p.day)) { delete p.day; }
+    lines = (body !== '' ? body : title).split(/\r\n|\r|\n/);
+    p.s = '';
+    for (i = 0; i < lines.length; i++) {
+      if (lines[i].replace(/^\s+|\s+$/g, '') !== '') { p.s = lines[i]; break; }
+    }
+    if (!validPayload(p)) { return null; }
+    return p;
+  }
+
+  // Handle one notification event.  Returns 'ok' or a reason ('not claude', 'unparsed', 'not newer', 'store failed').
+  // Persists {rx, p} only when p.ts is strictly newer than the stored payload's ts.  ctx.after() as in handleMessage.
+  function handleNotification(ev, ctx) {
+    var p, old, rx = nowSecs();
+    try {
+      if (!isClaudeNotif(ev)) { return 'not claude'; }
+      p = parseNotification(ev, rx);
+      if (!p) { return 'unparsed'; }
+      old = loadStored();
+      if (old && p.ts <= old.p.ts) { return 'not newer'; }
+      try { systemStorage.setItem(KEY, JSON.stringify({ rx: rx, p: p })); } catch (e) { return 'store failed'; }
+      try { if (ctx && typeof ctx.after === 'function') { ctx.after(); } } catch (e2) {}
+      return 'ok';
+    } catch (e3) {
+      return 'error';
+    }
+  }
+
+  // false when the owner set systemStorage 'claude.usage.notif' = "0" (or 0)
+  function notifAllowed() {
+    var v;
+    try { v = systemStorage.getItem(NOTIF_OFF_KEY); } catch (e) { return true; }
+    return !(v === '0' || v === 0);
+  }
+
+  // Guarded onNotification registration.  Returns the handler object (keep it for offNotification) or null.
+  function listenNotifications(fn) {
+    var N = null, h;
+    if (!notifAllowed()) { return null; }
+    try { N = require('system.notification'); } catch (e) { N = null; }
+    if (!N || typeof N.onNotification !== 'function') { return null; }
+    h = { callback: function (ev) { try { fn(ev); } catch (e2) {} } };
+    try { N.onNotification(h); } catch (e3) { log('onNotification threw ' + e3); return null; }
+    return h;
+  }
+
+  function unlistenNotifications(h) {
+    var N = null;
+    if (!h) { return; }
+    try { N = require('system.notification'); N.offNotification(h); } catch (e) { log('offNotification threw ' + e); }
+  }
+
   module.exports = {
     APP_ID: APP_ID,
     KEY: KEY,
@@ -127,7 +253,15 @@
     validPayload: validPayload,
     loadStored: loadStored,
     sendReply: sendReply,
-    handleMessage: handleMessage
+    handleMessage: handleMessage,
+    NOTIF_OFF_KEY: NOTIF_OFF_KEY,
+    expand: expand,
+    isClaudeNotif: isClaudeNotif,
+    parseNotification: parseNotification,
+    handleNotification: handleNotification,
+    notifAllowed: notifAllowed,
+    listenNotifications: listenNotifications,
+    unlistenNotifications: unlistenNotifications
   };
   return module.exports;
 })();

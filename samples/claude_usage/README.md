@@ -22,7 +22,7 @@ inside try/catch; missing payload fields render as `--`.
 | `pages/main/main.layout.json` | layout source of `pages/main/main.pld` (built by `scripts/pld_tool.py`): page `main` + 37 sibling widgets at absolute coordinates from design §5.3/§5.4 |
 | `values/strings.json` | `{"app_name": "Claude Usage"}` → `values/strings.bin` |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
-| `test_harness.py` | stdlib jerry harness (below); not packaged |
+| `test_harness.py` | stdlib jerry harness (below); not packaged. 81 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards |
 
 Payload field names used, all from `scripts/usage_payload.py:169-188`: `v, ts, day, act, today.{tok,sess,cost_cents},
 week.{tok,days}, month.tok, model`. (`today.in/out/cache`, `week.sess` and `s` are accepted but not drawn.) Wire text
@@ -92,6 +92,46 @@ the service survives `app.exit()` / swipe-exit of its own app (system services r
 routes a message to a subscriber that is a service rather than an app (the firmware may check "app running", not
 "subscriber exists"). **Not started at boot**: the launcher's boot list is hard-coded, so after a watch reboot the
 dashboard must be opened once before background pushes are accepted again [I].
+
+## Second source: phone notifications (iOS Shortcut via ANCS)
+
+With the watch bound to NoiseFit on the iPhone, iOS notifications reach the watch, and their text reaches JS only
+through `require('system.notification').onNotification({callback})` / `offNotification(sameObj)`; the event has
+`{id, sender, title, text_content, arrived_time (s), msg_type, ...}` and there is no store to read later
+(docs/ancs-notifications.md §1b/§1c) [C launcher]. So a scheduled iOS Shortcut that posts a notification updates the
+dashboard with no laptop and no sideloaded phone app.
+
+* **Who listens**: the service registers on every start (`onCreate`/`onStartCommand`, after dropping its previous
+  handler) and drops it in `onDestory`; heartbeat field `n: 1` says it is registered. While the page is shown it
+  waits 1.5 s and registers its own listener only if the heartbeat from this launch lacks `n: 1`; it always calls
+  `offNotification` in `onHide`/`onExit`. Every native call is in try/catch (`usageStore.listenNotifications`).
+  Off switch: systemStorage `claude.usage.notif` = `"0"` keeps both from registering.
+* **Match**: `title` or `text_content` starts with `Claude` (case-insensitive, leading spaces allowed). The parser
+  searches `title + "\n" + text_content`, so lines may also arrive joined by spaces.
+* **Text format** = `scripts/publish_usage.py` `build()` lines (numbers from `claude_usage.human()`: `512`, `847k`,
+  `2.7M`, `199M`, `1.3B`):
+  ```
+  Today 199M tok / 1 sess        -> today.tok 199000000, today.sess 1      (required)
+  7d 1.3B tok / 6 sess           -> week.tok 1300000000, week.sess 6       (required; "7 days"/"week" also accepted)
+  Out 847k today                 -> today.out 847000                       (optional)
+  Active: yes                    -> act 1 (yes/true/on/1; anything else or missing -> 0)
+  ```
+  Regexes (modules/usageStore.js): `\btoday[\s:=-]*N\s*([kmb])?\s*tok[a-z]*(?:[\s,/|;-]*(\d+)\s*sess)?`, the
+  same with `(?:\b7\s*d(?:ays?)?|\bweek)`, `\bout(?:put)?[\s:=-]*N\s*([kmb])?`,
+  `\bactive[\s:=-]*(yes|no|true|false|on|off|1|0)\b`, all case-insensitive, `N = [0-9]+(?:\.[0-9]+)?`;
+  `k/M/B` multiply by 1e3/1e6/1e9 and round.
+* **Payload**: `{v:1, ts: arrived_time (or watch now), day: local YYYYMMDD of ts, act, today:{tok[,sess][,out]},
+  week:{tok[,sess]}, s: first non-empty line of text_content verbatim, src:'notif'}`; no `model`, `month`,
+  `week.days` (tile 3 shows `MONTH --`, bars hidden). Stored as `{rx, p}` in `claude.usage.last` only when `ts` is
+  strictly newer than the stored payload's (`'not newer'` otherwise), so a re-delivered notification is a no-op; the
+  page redraws via its storage onChange. PC pushes are now stored with `src:'push'`.
+
+Open [?]: whether a `/user/apps` app may load `system.notification`; whether a second `onNotification` replaces the
+launcher's listener (then the watch's own message centre stops getting notifications while ours is registered;
+use the off switch); which `sender` tag a Shortcuts notification gets (irrelevant to us, we match on text) and
+whether the launcher's gates (`notificationEnable == 1`, iOS `senders` map) also apply natively before our callback;
+whether `arrived_time` is the watch clock (assumed); whether iOS truncates `text_content` (all four lines are about
+90 characters).
 
 ## Build
 
@@ -200,3 +240,8 @@ locales. Not yet installed on the watch.
 JRRY v17 flags 0x100 (`app.js` 3102 B, `modules/usageStore.js` 2552 B, `pages/main/main.js` 5546 B,
 `service/usageService.js` 2140 B); `prc_tool list`: names known 9/9 in all 3 locales. Harness: **HARNESS PASS,
 63 checks** (21 new: store module, service alone, app + service, fallbacks). Not yet installed on the watch.
+
+## Built artifact (notification source, 2026-10-31)
+
+Same build command -> `out/com.claude.usage.prc` (= `out/app.prc`): sha1 `f836aa3494c1c3d91a70d2835383be0d33024737`, 22084 B; snapshots `app.js` 3102 B, `modules/usageStore.js` 5432 B (flags 0x101 = has regex literals, like Calculator's `calcOperation.js`), `pages/main/main.js` 6620 B, `service/usageService.js` 2616 B; `prc_tool list`:
+names known 9/9 in all 3 locales. Harness: **HARNESS PASS, 81 checks**. Not yet installed on the watch.

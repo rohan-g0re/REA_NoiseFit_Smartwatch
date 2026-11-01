@@ -20,10 +20,14 @@
 // replies {ok, v, ts, rx, shown:null, page:'service'} when taskId != -1.  The page redraws itself through
 // systemStorage.onChange on that key.  Heartbeat: systemStorage 'claude.usage.svc' = {"t": secs, "sub": 1|0, "why"}
 // written on each (re)subscribe so app.js can tell the service is up.
+// Second source: require('system.notification').onNotification({callback}) -> usageStore.handleNotification (iOS
+// Shortcut notification starting with "Claude", parsed into payload v1 with src:'notif'); heartbeat field
+// "n": 1 when that listener is registered (the page registers its own only when it is not).
 (function () {
   var store = null;
   var sub = null;              // the exact object given to subscribeMsg; unsubscribeMsg needs it (reads .protype) [C]
-  var state = { lastResult: '', lastReply: null, count: 0 };
+  var notif = null;            // the exact object given to system.notification.onNotification (offNotification needs it)
+  var state = { lastResult: '', lastReply: null, count: 0, notifResult: '', notifCount: 0 };
 
   function log(s) {
     try { console.log('claude.usage.svc: ' + s); } catch (e) {}
@@ -43,8 +47,28 @@
     try { t = Math.floor(new Date().getTime() / 1000); } catch (e0) { t = 0; }
     try {
       systemStorage.setItem(store ? store.HEARTBEAT_KEY : 'claude.usage.svc',
-        JSON.stringify({ t: t, sub: ok ? 1 : 0, why: String(why) }));
+        JSON.stringify({ t: t, sub: ok ? 1 : 0, n: notif ? 1 : 0, why: String(why) }));
     } catch (e) {}
+  }
+
+  // Second source: phone notifications (docs/ancs-notifications.md).  Re-registered on every start, dropped on destroy.
+  // Unknown [?]: whether a user app may load system.notification, and whether a second listener replaces the
+  // launcher's -- the owner can switch it off with systemStorage 'claude.usage.notif' = "0".
+  function unlistenNotif() {
+    if (!notif) { return; }
+    try { if (store) { store.unlistenNotifications(notif); } } catch (e) {}
+    notif = null;
+  }
+
+  function listenNotif() {
+    unlistenNotif();
+    if (!store || typeof store.listenNotifications !== 'function') { return; }
+    try {
+      notif = store.listenNotifications(function (ev) {
+        state.notifCount++;
+        state.notifResult = store.handleNotification(ev, { holder: state });
+      });
+    } catch (e) { notif = null; }
   }
 
   function unsubscribe() {
@@ -60,6 +84,7 @@
     var MC = null, mine;
     if (!store) { store = loadStore(); }
     if (!store) { log('usageStore not loadable'); heartbeat(false, 'nostore'); return; }
+    try { listenNotif(); } catch (e0) { notif = null; }
     try { MC = require('mobileConnection'); } catch (e) { MC = null; }
     if (!MC || typeof MC.subscribeMsg !== 'function') { heartbeat(false, 'nomc'); return; }
     unsubscribe();
@@ -98,6 +123,7 @@
   module.exports = {
     state: state,
     isSubscribed: function () { return !!sub; },
+    isListening: function () { return !!notif; },
     onCreate: function () {
       try { subscribe('create'); } catch (e) {}
     },
@@ -105,10 +131,10 @@
       try { subscribe(argOf(arg) === undefined ? 'start' : argOf(arg)); } catch (e) {}
     },
     onDestory: function () {
-      try { unsubscribe(); heartbeat(false, 'destroy'); } catch (e) {}
+      try { unsubscribe(); unlistenNotif(); heartbeat(false, 'destroy'); } catch (e) {}
     },
     onDestroy: function () {
-      try { unsubscribe(); heartbeat(false, 'destroy'); } catch (e) {}
+      try { unsubscribe(); unlistenNotif(); heartbeat(false, 'destroy'); } catch (e) {}
     }
   };
   return module.exports;

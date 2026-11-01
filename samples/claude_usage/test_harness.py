@@ -8,7 +8,7 @@ module.exports becomes SVC.  app.serviceStart is absent (svc_mode 'none', the pr
 (onCreate once, then onStartCommand(arg), 'run'), or calls fail ('fail'), or does nothing ('silent').
 systemStorage.setItem fires onChange watchers synchronously; setTimeout callbacks run only on runTimeouts().  The prelude stubs the PersimWear globals the apps use (App, Page, require, pm, app,
 systemStorage, setInterval/clearInterval, console) and pins the clock (Date with no arguments = the scenario's
-`now`).  Page({...}) gets a setData that prints its argument; systemStorage is an in-memory map seeded per
+`now`).  require('system.notification') records onNotification handlers; notify(ev) calls them.  Page({...}) gets a setData that prints its argument; systemStorage is an in-memory map seeded per
 scenario and printed at the end; require('mobileConnection').subscribeMsg records the subscription so the driver
 can deliver the wire text the PC sends ({"intent": 30001, "data": <payload>, "taskId": -1}, json.dumps default
 separators, scripts/push_usage_watch.py:73-75); sendMsg prints its options object (the taskId reply) and answers
@@ -57,6 +57,7 @@ var systemStorage = {
   offChange: function (w) { var i = WATCH.indexOf(w); OUT('OFFCHANGE', i >= 0); if (i >= 0) { WATCH.splice(i, 1); } }
 };
 var module = { exports: {} };
+var NOTIFS = [];
 var SUBS = [], A = null, P = null, TIMERS = {}, TOUTS = {}, NEXT_T = 1, SVC = null, SVC_CREATED = false;
 var SVC_MODE = '%(svc_mode)s';
 var console = { log: function (s) { OUT('LOG', String(s)); }, error: function (s) { OUT('LOG', String(s)); } };
@@ -70,6 +71,10 @@ var MODS = {
     subscribeMsg: function (s) { SUBS.push(s); OUT('SUBSCRIBE', s.reciver); },
     unsubscribeMsg: function (s) { var i = SUBS.indexOf(s); OUT('UNSUBSCRIBE', i >= 0); if (i >= 0) { SUBS.splice(i, 1); } },
     sendMsg: function (s) { OUT('SENDMSG', s); if (typeof s.success === 'function') { s.success(205); } }
+  },
+  'system.notification': {
+    onNotification: function (h) { NOTIFS.push(h); OUT('ONNOTIF', 1); },
+    offNotification: function (h) { var i = NOTIFS.indexOf(h); OUT('OFFNOTIF', i >= 0); if (i >= 0) { NOTIFS.splice(i, 1); } }
   },
   touch: { PageTouchInit: function () {}, PageTouchUninit: function () {}, PageTouchEvent: function () {} },
   transitions: { applist2App: function () {}, appOrPageEnterAnim: function () {} }
@@ -89,6 +94,11 @@ if (SVC_MODE !== 'none') {
     if (typeof o.success === 'function') { o.success(); }
   };
   app.serviceStop = function (o) { OUT('SERVICESTOP', o.uri); if (SVC && SVC_CREATED) { SVC_CREATED = false; SVC.onDestory(); } };
+}
+function notify(ev) {
+  var i, s = NOTIFS.slice(0);
+  if (!s.length) { OUT('NONOTIF', 1); return; }
+  for (i = 0; i < s.length; i++) { s[i].callback(ev); }
 }
 function deliver(text) {
   var i, s = SUBS.slice(0);
@@ -244,8 +254,8 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle + "deliver(%s);\nP.onHide(); A.onExit({});\n" % q(wire(PAYLOAD)), label="msg")
     st = final(ev, "STORE") or {}
     rec = json.loads(st.get(KEY, "null") or "null")
-    h.check("msg: storage key claude.usage.last = {rx, p: payload verbatim}",
-            rec is not None and rec.get("p") == PAYLOAD and rec.get("rx") == NOW)
+    h.check("msg: storage key claude.usage.last = {rx, p: payload + src:'push'}",
+            rec is not None and rec.get("p") == dict(PAYLOAD, src="push") and rec.get("rx") == NOW)
     sd = last_setdata(ev)
     want = {"lbl_big": "154M", "lbl_caption": "tokens today", "lbl_t1_value": "1", "lbl_t2_value": "1.3B",
             "lbl_t3_label": "MONTH", "lbl_t3_value": "4.4B", "lbl_footer": "updated 2m ago - fable-5.1",
@@ -316,7 +326,7 @@ def main(argv):
         rec = json.loads((final(ev, "STORE") or {}).get(KEY, "null") or "null")
         sd = last_setdata(ev)
         h.check("usage_payload.build_payload output: valid, accepted, rendered",
-                up.validate(p_real) == [] and rec is not None and rec["p"] == p_real
+                up.validate(p_real) == [] and rec is not None and rec["p"] == dict(p_real, src="push")
                 and sd["lbl_big"].get("value") == up.cu.human(p_real["today"]["tok"])
                 and sd["lbl_t2_value"].get("value") == up.cu.human(p_real["week"]["tok"]),
                 "today %s" % up.cu.human(p_real["today"]["tok"]))
@@ -393,7 +403,7 @@ def main(argv):
     rs = [v for t, v in ev if t == "SENDMSG"]
     h.check("usageStore: handleMessage ok/'bad json'/'older ts' (reply ok 0, no ctx)",
             final(ev, "R1") == "ok" and final(ev, "R2") == "bad json" and final(ev, "R3") == "older ts"
-            and final(ev, "L") == {"rx": NOW, "p": PAYLOAD} and len(rs) == 1
+            and final(ev, "L") == {"rx": NOW, "p": dict(PAYLOAD, src="push")} and len(rs) == 1
             and rs[0]["message"]["data"]["err"] == "older ts" and rs[0]["message"]["taskId"] == 5, q(rs))
 
     # 6. background service alone (service/usageService.js): boot-style start, deliveries, destroy
@@ -411,9 +421,9 @@ def main(argv):
     h.check("svc: onCreate+onStartCommand -> one live subscription reciver 'com.claude.usage'",
             rc == 0 and final(ev, "ACTIVE") == 1 and subs and all(x == "com.claude.usage" for x in subs))
     hbs = hb_writes(ev)
-    h.check("svc: heartbeat {t: now, sub: 1, why: 'boot'}, then sub 0 'destroy'",
-            any(x == {"t": NOW, "sub": 1, "why": "boot"} for x in hbs) and hbs
-            and hbs[-1] == {"t": NOW, "sub": 0, "why": "destroy"}, q(hbs))
+    h.check("svc: heartbeat {t: now, sub: 1, n: 1, why: 'boot'}, then sub 0 n 0 'destroy'",
+            any(x == {"t": NOW, "sub": 1, "n": 1, "why": "boot"} for x in hbs) and hbs
+            and hbs[-1] == {"t": NOW, "sub": 0, "n": 0, "why": "destroy"}, q(hbs))
     rs = [v for t, v in ev if t == "SENDMSG"]
     h.check("svc: reply taskId 21 {ok:1,v:1,ts,rx,shown:null,page:'service'}",
             len(rs) == 2 and rs[0] == {"packageName": "local.control", "sender": "com.claude.usage", "message":
@@ -423,7 +433,8 @@ def main(argv):
             len(rs) == 2 and rs[1]["message"]["taskId"] == 22 and rs[1]["message"]["data"]["err"] == "older ts")
     st = final(ev, "STORE") or {}
     h.check("svc: stored record == app.js's {rx, p}; push after onDestory dropped",
-            json.loads(st.get(KEY, "null") or "null") == {"rx": NOW, "p": PAYLOAD} and final(ev, "NOSUB") == 1
+            json.loads(st.get(KEY, "null") or "null") == {"rx": NOW, "p": dict(PAYLOAD, src="push")}
+            and final(ev, "NOSUB") == 1
             and final(ev, "ACTIVE2") == 0)
     sv = final(ev, "SVCSTATE") or {}
     h.check("svc: state count 3, lastResult 'invalid payload', lastReply 205",
@@ -431,20 +442,22 @@ def main(argv):
     rc, ev = h.run(cu, "delete MODS['modules/usageStore'];\nSVC.onCreate();\nOUT('ACTIVE', SUBS.length);\n",
                    app=False, service=True, label="svcnostore")
     h.check("svc: usageStore not loadable -> no throw, no sub, hb 'nostore'",
-            rc == 0 and final(ev, "ACTIVE") == 0 and hb_writes(ev) == [{"t": NOW, "sub": 0, "why": "nostore"}])
+            rc == 0 and final(ev, "ACTIVE") == 0 and hb_writes(ev) == [{"t": NOW, "sub": 0, "n": 0, "why": "nostore"}])
 
     # 7. app + service together: app starts the service and does not subscribe itself; page redraws on onChange
     newer2 = dict(PAYLOAD, ts=NOW - 10)
     rc, ev = h.run(cu, lifecycle + "runTimeouts();\nOUT('APPSUB', A.usageSub);\nOUT('ACTIVE', SUBS.length);\n"
-                   "deliver(%s);\nP.onHide(); P.onExit(); A.onExit({});\nOUT('ACTIVE2', SUBS.length);\n"
+                   "OUT('NLIST', NOTIFS.length);\ndeliver(%s);\nP.onHide(); P.onExit(); A.onExit({});\n"
+                   "OUT('ACTIVE2', SUBS.length);\n"
                    "OUT('MARK', 1);\ndeliver(%s);\n" % (q(wire(PAYLOAD, task_id=23)), q(wire(newer2))),
                    svc_mode="run", service=True, label="svcapp")
     starts = [v for t, v in ev if t == "SERVICESTART"]
     h.check("app+svc: onLaunch serviceStart({uri:'app://com.claude.usage#service/usageService.js', arg:'launch'})",
             bool(starts) and starts[0] == {"uri": "app://com.claude.usage#service/usageService.js", "arg": "launch"},
             q(starts))
-    h.check("app+svc: 1.5 s heartbeat check -> app not subscribed, one live sub",
-            final(ev, "SETTIMEOUT") == 1500 and final(ev, "APPSUB") is None and final(ev, "ACTIVE") == 1)
+    h.check("app+svc: 1.5 s checks -> app not subscribed, page no own notif listener",
+            final(ev, "SETTIMEOUT") == 1500 and final(ev, "APPSUB") is None and final(ev, "ACTIVE") == 1
+            and final(ev, "NLIST") == 1)
     tags = [t for t, _ in ev]
     i_set = [i for i, (t, v) in enumerate(ev) if t == "SETITEM" and v[0] == KEY]
     i_big = [i for i, (t, v) in enumerate(ev) if t == "SETDATA" and v.get("lbl_big", {}).get("value") == "154M"]
@@ -483,9 +496,103 @@ def main(argv):
                    "SVC.onCreate();\n", app=False, service=True, label="svcthrow")
     h.check("svc: subscribeMsg throwing -> no exception, hb sub 0 'threw'",
             rc == 0 and json.loads((final(ev, "STORE") or {}).get(HB, "null") or "null")
-            == {"t": NOW, "sub": 0, "why": "threw"})
+            == {"t": NOW, "sub": 0, "n": 1, "why": "threw"})
 
-    # 9. hello_js
+    # 10. second source: phone notifications (system.notification) parsed from the publish_usage.py gist text
+    GIST = "Today 199M tok / 1 sess\n7d 1.3B tok / 6 sess\nOut 847k today\nActive: yes"
+    EV_A = {"id": 7, "sender": "default", "title": "Claude", "text_content": GIST, "arrived_time": NOW - 30,
+            "msg_type": "TextMsg"}
+    WANT_A = {"v": 1, "ts": NOW - 30, "day": DAY, "act": 1,
+              "today": {"tok": 199000000, "sess": 1, "out": 847000}, "week": {"tok": 1300000000, "sess": 6},
+              "s": "Today 199M tok / 1 sess", "src": "notif"}
+    samples = [
+        ("gist 4 lines, title 'Claude'", EV_A, WANT_A),
+        ("missing Out/Active lines, 'Claude usage' header in body",
+         {"title": "", "text_content": "Claude usage\nToday 2.7M tok / 3 sess\n7d 12.3B tok / 40 sess",
+          "arrived_time": NOW},
+         {"v": 1, "ts": NOW, "day": DAY, "act": 0, "today": {"tok": 2700000, "sess": 3},
+          "week": {"tok": 12300000000, "sess": 40}, "s": "Claude usage", "src": "notif"}),
+        ("one line, 'CLAUDE:' prefix, title not Claude, Active: no",
+         {"title": "Shortcuts", "text_content": "CLAUDE: Today 154M tok / 1 sess 7d 1.3B tok / 6 sess Out 999 today "
+          "Active: no", "arrived_time": NOW - 5},
+         {"v": 1, "ts": NOW - 5, "day": DAY, "act": 0, "today": {"tok": 154000000, "sess": 1, "out": 999},
+          "week": {"tok": 1300000000, "sess": 6},
+          "s": "CLAUDE: Today 154M tok / 1 sess 7d 1.3B tok / 6 sess Out 999 today Active: no", "src": "notif"}),
+        ("no arrived_time -> ts = now; plain 512 / 1k, no sess",
+         {"title": "claude", "text_content": "Today 512 tok\n7d 1k tok"},
+         {"v": 1, "ts": NOW, "day": DAY, "act": 0, "today": {"tok": 512}, "week": {"tok": 1000},
+          "s": "Today 512 tok", "src": "notif"}),
+        ("not Claude (WhatsApp)", {"title": "WhatsApp", "text_content": GIST, "arrived_time": NOW}, None),
+        ("Claude but 7d line missing", {"title": "Claude", "text_content": "Today 199M tok / 1 sess\nOut 847k today"},
+         None),
+        ("Claude but no numbers", {"title": "Claude", "text_content": "usage unavailable"}, None),
+        ("event as JSON string", q(EV_A), WANT_A),
+    ]
+    drv = "var S = MODS['modules/usageStore'];\nOUT('X', [S.expand('1.3', 'B'), S.expand('847', 'k'), " \
+          "S.expand('199', 'M'), S.expand('2.7', 'm'), S.expand('42'), S.expand('x', 'k')]);\n"
+    for i, (_, ev_in, _) in enumerate(samples):
+        drv += "OUT('P%d', S.parseNotification(%s, %d));\n" % (i, q(ev_in), NOW)
+    rc, ev = h.run(cu, drv, app=False, label="nparse")
+    h.check("notif: expand 1.3B/847k/199M/2.7m/42/x", final(ev, "X") == [1300000000, 847000, 199000000, 2700000, 42,
+                                                                          None], q(final(ev, "X")))
+    for i, (name, _, want) in enumerate(samples):
+        got = final(ev, "P%d" % i)
+        h.check("notif parse: %s" % name, got == want, "" if got == want else q(got))
+
+    rc, ev = h.run(cu, "var S = MODS['modules/usageStore'];\nOUT('H1', S.handleNotification(%s));\n"
+                   "OUT('H2', S.handleNotification(%s));\nOUT('H3', S.handleNotification(%s));\n"
+                   "OUT('H4', S.handleNotification(%s));\nOUT('H5', S.handleNotification(%s));\n"
+                   "OUT('H6', S.handleNotification(null));\n"
+                   % (q(EV_A), q(EV_A), q(dict(EV_A, arrived_time=NOW - 500)), q({"title": "Mail", "text_content": "x"}),
+                      q({"title": "Claude", "text_content": "?"})),
+                   store=stored(PAYLOAD), app=False, label="nhandle")
+    rec = json.loads((final(ev, "STORE") or {}).get(KEY, "null") or "null")
+    h.check("notif handle: newer -> stored {rx, p(src notif)}; same/older 'not newer'",
+            [final(ev, "H%d" % i) for i in range(1, 7)] == ["ok", "not newer", "not newer", "not claude", "unparsed",
+                                                             "not claude"]
+            and rec == {"rx": NOW, "p": WANT_A}, q([final(ev, "H%d" % i) for i in range(1, 7)]))
+
+    rc, ev = h.run(cu, "SVC.onCreate();\nOUT('NL', NOTIFS.length);\nnotify(%s);\nOUT('SVCSTATE', SVC.state);\n"
+                   "SVC.onDestory();\nOUT('NL2', NOTIFS.length);\n" % q(EV_A), app=False, service=True, label="nsvc")
+    rec = json.loads((final(ev, "STORE") or {}).get(KEY, "null") or "null")
+    sv = final(ev, "SVCSTATE") or {}
+    h.check("notif svc: onCreate registers onNotification, event stored (src notif)",
+            final(ev, "NL") == 1 and rec == {"rx": NOW, "p": WANT_A} and sv.get("notifResult") == "ok")
+    h.check("notif svc: onDestory offNotification(same object), 0 listeners",
+            final(ev, "OFFNOTIF") is True and final(ev, "NL2") == 0)
+    rc, ev = h.run(cu, "delete MODS['system.notification'];\nSVC.onCreate();\nOUT('ACTIVE', SUBS.length);\n"
+                   "SVC.onDestory();\n", app=False, service=True, label="nnomod")
+    hbs = hb_writes(ev)
+    h.check("notif guarded: require('system.notification') throws -> no throw, msgs still subscribed, n 0",
+            rc == 0 and final(ev, "ACTIVE") == 1 and hbs and hbs[0]["n"] == 0 and hbs[0]["sub"] == 1, q(hbs))
+    rc, ev = h.run(cu, "MODS['system.notification'].onNotification = function () { throw new Error('x'); };\n"
+                   "MODS['system.notification'].offNotification = function () { throw new Error('y'); };\n"
+                   "SVC.onCreate();\nOUT('ACTIVE', SUBS.length);\nSVC.onDestory();\n",
+                   app=False, service=True, label="nthrow")
+    hbs = hb_writes(ev)
+    h.check("notif guarded: onNotification/offNotification throwing -> no throw, n 0",
+            rc == 0 and final(ev, "ACTIVE") == 1 and hbs and hbs[0]["n"] == 0, q(hbs))
+    rc, ev = h.run(cu, "SVC.onCreate();\nOUT('NL', NOTIFS.length);\n", store={"claude.usage.notif": "0"},
+                   app=False, service=True, label="noff")
+    h.check("notif off switch: systemStorage claude.usage.notif = '0' -> no listener",
+            final(ev, "NL") == 0 and "ONNOTIF" not in [t for t, _ in ev] and hb_writes(ev)[0]["n"] == 0)
+
+    rc, ev = h.run(cu, lifecycle + "OUT('NL0', NOTIFS.length);\nrunTimeouts();\nOUT('NL', NOTIFS.length);\n"
+                   "notify(%s);\nOUT('PR', P.notifResult);\nP.onHide();\nOUT('NL2', NOTIFS.length);\nOUT('MARK', 1);\n"
+                   "notify(%s);\n" % (q(EV_A), q(dict(EV_A, arrived_time=NOW - 1))), svc_mode="silent",
+                   label="npage")
+    sd = last_setdata(ev)
+    tags = [t for t, _ in ev]
+    h.check("notif page fallback: no service listener -> page registers after 1.5 s, renders 199M",
+            final(ev, "NL0") == 0 and final(ev, "NL") == 1 and final(ev, "PR") == "ok"
+            and sd.get("lbl_big", {}).get("value") == "199M" and sd.get("lbl_t2_value", {}).get("value") == "1.3B")
+    h.check("notif page fallback: onHide offNotification(same object), later events not received",
+            final(ev, "NL2") == 0 and final(ev, "OFFNOTIF") is True and "NONOTIF" in tags[tags.index("MARK"):])
+    rc, ev = h.run(cu, lifecycle + "MODS['system.notification'].onNotification = function () { throw new Error('x'); };"
+                   "\nrunTimeouts();\nP.onHide(); P.onExit();\n", svc_mode="silent", label="npagethrow")
+    h.check("notif page fallback: onNotification throwing -> no exception", rc == 0)
+
+    # 11. hello_js
     rc, ev = h.run(os.path.join(SAMPLES, "hello_js"), "A.onLaunch({}); P.onLoad({}); P.onShow(); P.onExit();\n",
                    label="hello")
     h.check("hello_js: App page 'pages/main/main', setData lbl_42 = '42'",
