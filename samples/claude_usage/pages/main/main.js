@@ -1,4 +1,4 @@
-// com.claude.usage pages/main/main.js -- the single dark screen of docs/claude-app-design.md 5.
+// com.claude.usage pages/main/main.js -- the dark dashboard of docs/claude-app-design.md 5 plus the weekly-limit row.
 // ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
 // Renders from systemStorage key KEY ({"rx": secs, "p": payload v1}, written on intent 30001 by
@@ -9,6 +9,9 @@
 // service's heartbeat (systemStorage 'claude.usage.svc' .n) says it is not listening, the page registers its own
 // require('system.notification').onNotification listener after NOTIF_CHECK_MS and always drops it in onHide/onExit.
 // Widget ids are those of main.layout.json; every update goes through this.setData({<id>: {props}}).
+// Weekly limit: lbl_week "WEEK 42%" / "WEEK --" (week.pct null/absent), fill_week width = pct% of the 330 px track,
+// lbl_sess "5h 12%" (sess.pct) only when present.  Tapping the week area (btn_week, bindtap onWeekTap) opens
+// pages/days/days with pm.navigateTo({url}) (Timer onClickCustomBtn / Calculator tipPress shape, watch-app-api.md 3.1).
 (function () {
   var KEY = 'claude.usage.last';
   var HEARTBEAT_KEY = 'claude.usage.svc';
@@ -23,12 +26,16 @@
   var C_AMBER = 0xffe0a040;
   var FRESH_S = 20 * 60;
   var STALE_S = 2 * 3600;
-  var BAR_X0 = 43, BAR_PITCH = 48, BAR_W = 36, BAR_BOTTOM = 410, BAR_MAX = 70, BAR_MIN = 2;
+  var BAR_X0 = 43, BAR_PITCH = 48, BAR_W = 36, BAR_BOTTOM = 402, BAR_MAX = 70, BAR_MIN = 2;
+  var TRK_X = 40, TRK_Y = 302, TRK_W = 330, TRK_H = 14;   // weekly-limit track (trk_week); fill_week = pct% of it
+  var DAYS_URL = 'pages/days/days';
+  var NAV_GAP_MS = 800;                   // ignore a second tap this soon after a navigation (double push) [I]
   var DAY_LETTERS = 'SMTWTFS';
   var DATA_IDS = ['lbl_header', 'dot_live', 'lbl_big', 'lbl_caption', 'tile_1', 'tile_2', 'tile_3',
     'lbl_t1_label', 'lbl_t1_value', 'lbl_t2_label', 'lbl_t2_value', 'lbl_t3_label', 'lbl_t3_value',
     'bar_0', 'bar_1', 'bar_2', 'bar_3', 'bar_4', 'bar_5', 'bar_6',
-    'lbl_d0', 'lbl_d1', 'lbl_d2', 'lbl_d3', 'lbl_d4', 'lbl_d5', 'lbl_d6', 'lbl_footer'];
+    'lbl_d0', 'lbl_d1', 'lbl_d2', 'lbl_d3', 'lbl_d4', 'lbl_d5', 'lbl_d6', 'lbl_footer',
+    'lbl_week', 'lbl_sess', 'trk_week', 'fill_week', 'lbl_go', 'btn_week'];
 
   var touch = null;
   var transitions = null;
@@ -57,6 +64,21 @@
       }
     }
     return String(Math.floor(n));
+  }
+
+  // payload % (int 0..100, or null = unknown) -> clamped int or null; same rule as modules/usageFmt.clampPct
+  function clampPct(x) {
+    var v;
+    if (typeof x === 'number') {
+      v = x;
+    } else if (typeof x === 'string' && /^\s*-?[0-9]+(?:\.[0-9]+)?\s*$/.test(x)) {
+      v = parseFloat(x);
+    } else {
+      return null;
+    }
+    if (!isFinite(v)) { return null; }
+    v = Math.round(v);
+    return v < 0 ? 0 : (v > 100 ? 100 : v);
   }
 
   function money(cents) {
@@ -94,7 +116,7 @@
   // Pure function: stored record + watch clock -> {widgetId: props}.  Exported on the page for tests.
   function view(rec, nowMs) {
     var out = {}, i, p, t, w, age, now, clockOk, d, watchDay, fresh, stale, late, newDay, numCol, cap, foot;
-    var days, max, h, ok, v3, l3;
+    var days, max, h, ok, v3, l3, pct, spct, fw;
     if (!rec) {
       for (i = 0; i < DATA_IDS.length; i++) { out[DATA_IDS[i]] = { hide: true }; }
       out.lbl_wait = { visible: true, value: 'Waiting for PC' };
@@ -162,6 +184,18 @@
     } else {
       foot = 'updated ' + ageText(age);
     }
+    // weekly limit (week.pct) as "WEEK 42%" + a filled bar; 5-hour session % (sess.pct) as a small line
+    pct = clampPct(w.pct);
+    out.lbl_week = show({ value: 'WEEK ' + (pct === null ? DASH : pct + '%'),
+                          foreground: pct !== null && pct >= 90 ? C_AMBER : numCol });
+    out.trk_week = show({});
+    fw = pct === null ? 0 : Math.round(TRK_W * pct / 100);
+    out.fill_week = fw >= 2 ? show({ rect: { x: TRK_X, y: TRK_Y, width: fw, height: TRK_H } }) : { hide: true };
+    spct = isObj(p.sess) ? clampPct(p.sess.pct) : null;
+    out.lbl_sess = spct === null ? { hide: true } : show({ value: '5h ' + spct + '%' });
+    out.lbl_go = show({});
+    out.btn_week = show({});
+
     if (clockOk && !stale && typeof p.model === 'string' && p.model.length > 0) { foot = foot + SEP + p.model.slice(0, 16); }
     out.lbl_footer = show({ value: foot, foreground: (late || stale) ? C_AMBER : C_SECONDARY });
     return out;
@@ -175,7 +209,10 @@
     notifResult: '',
     lastView: null,
     lastShown: null,
+    lastNav: null,
+    navT: 0,
     view: view,
+    clampPct: clampPct,
     human: human,
     onLoad: function (o) {
       try { if (touch) { touch.PageTouchInit(this); } } catch (e) {}
@@ -291,6 +328,20 @@
       this.lastShown = s;
       try { inst = app.getInstance(); } catch (e1) { inst = null; }
       try { if (inst && typeof inst === 'object') { inst.lastShown = s; } } catch (e2) {}
+    },
+    // bindtap of btn_week (transparent button over the weekly-limit row and the 7 bars)
+    // [C] Timer mainWindow onTimeBtnClick func@0x370: transitions.appOrPageEnterAnim(true); pm.navigateTo({url, value})
+    onWeekTap: function (e) {
+      var t = 0;
+      try { if (e && e.type !== undefined && e.type !== 'tap') { return; } } catch (x0) {}
+      try { t = new Date().getTime(); } catch (xt) { t = 0; }
+      if (this.navT && t && t - this.navT >= 0 && t - this.navT < NAV_GAP_MS) { return; }
+      this.navT = t;
+      this.lastNav = DAYS_URL;
+      try { if (transitions) { transitions.appOrPageEnterAnim(true); } } catch (x1) {}
+      try { pm.navigateTo({ url: DAYS_URL }); } catch (x2) {
+        try { console.log('claude.usage: navigateTo failed ' + x2); } catch (x3) {}
+      }
     },
     onPageTouch: function (e) {
       try {
