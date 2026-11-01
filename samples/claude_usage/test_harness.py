@@ -1173,17 +1173,24 @@ MODS.bluetooth = {
             s0.get("ok") is True and s0.get("connected") is True and s0.get("link") == 1 and s0.get("power") is True
             and final(ev, "AV") is True, q(s0))
     h.check("btlink cycle: close -> link down -> open -> link up, cb once {ok:true}, busy only while running",
-            final(ev, "LOG") == ["close", "open"] and len(cbs) == 1 and cbs[0]["ok"] is True
+            final(ev, "LOG")[:2] == ["close", "open"] and len(cbs) == 1 and cbs[0]["ok"] is True
             and final(ev, "BUSY") is True and final(ev, "BUSY2") is False, q([final(ev, "LOG"), cbs]))
-    h.check("btlink cycle: 4 s fallback does not open a second time; btFlag ends 1",
-            final(ev, "LOG2") == ["close", "open"] and final(ev, "FLAG") == 1)
-    # link never reported down and the clock frozen: callbacks stall, the fallback timer still re-opens the radio
-    rc, ev = h.run(cu, cyc_drv + "BT_STICKY = true;\nB.cycle(cb);\nB.cycle(cb);\nrunTimeouts();\nOUT('LOG', BT_LOG);\n"
+    h.check("btlink cycle: 1.5 s forced open() runs too (unconditional); no retry once isPowerOn(); btFlag 1",
+            final(ev, "LOG") == ["close", "open", "open"] and final(ev, "LOG2") == ["close", "open", "open"]
+            and final(ev, "FLAG") == 1, q(final(ev, "LOG2")))
+    dg = json.loads((final(ev, "STORE") or {}).get("claude.chat.bt", "null") or "null") or {}
+    h.check("btlink diag key claude.chat.bt: close ok, last open 'force' n 2, check n 1 power true, timestamps",
+            dg.get("close") == {"t": NOW, "ok": 1, "err": None}
+            and dg.get("open") == {"t": NOW, "ok": 1, "err": None, "why": "force", "n": 2}
+            and dg.get("check") == {"t": NOW, "n": 1, "power": True} and dg.get("t") == NOW, q(dg))
+    # power reads on and the link never drops, clock frozen: the cycle's callbacks stall; the forced open still runs
+    rc, ev = h.run(cu, cyc_drv + "BT_STICKY = true;\nMODS.bluetooth.isPowerOn = function () { return 1; };\n"
+                   "B.cycle(cb);\nB.cycle(cb);\nrunTimeouts();\nOUT('LOG', BT_LOG);\n"
                    "OUT('N', RES.length);\nNOW_MS += 4000;\nrunTimeouts();\nrunTimeouts();\nrunTimeouts();\n"
                    "OUT('LOG2', BT_LOG);\nOUT('BUSY', B.busy());\n", app=False, extra=FAKE_BT, label="btstall")
     cbs = [v for t, v in ev if t == "CB"]
-    h.check("btlink fallback: callbacks stalled -> open() from the hard timer on the first timer run",
-            final(ev, "LOG") == ["close", "open"], q(final(ev, "LOG")))
+    h.check("btlink stall: callbacks stalled -> forced open() on the first timer run (1.5 s)",
+            final(ev, "LOG") == ["close", "open"] and final(ev, "N") == 1, q(final(ev, "LOG")))
     h.check("btlink busy: 2nd cycle during a running one -> {ok:false, err:'busy'}, radio untouched",
             cbs and cbs[0] == {"ok": False, "err": "busy"} and final(ev, "LOG")[:1] == ["close"])
     h.check("btlink fallback: cycle completes later without a second open(), busy cleared",
@@ -1197,13 +1204,50 @@ MODS.bluetooth = {
             and cbs[0]["ok"] is False and cbs[0]["err"] == "open failed", q([final(ev, "LOG"), cbs]))
     rc, ev = h.run(cu, cyc_drv + "BT_FAIL.close = true;\nB.cycle(cb);\nrunTimeouts();\nOUT('LOG', BT_LOG);\n",
                    app=False, extra=FAKE_BT, label="btclosefail")
-    h.check("btlink: close() throws -> still open() (radio never left off), no exception",
-            rc == 0 and final(ev, "LOG") == ["close", "open"], q(final(ev, "LOG")))
+    h.check("btlink: close() throws -> still open() (cycle + forced), no exception",
+            rc == 0 and final(ev, "LOG") == ["close", "open", "open"], q(final(ev, "LOG")))
     rc, ev = h.run(cu, cyc_drv + "setTimeout = function () { throw new Error('no timers'); };\nB.cycle(cb);\n"
                    "OUT('LOG', BT_LOG);\n", app=False, extra=FAKE_BT, label="btnotimer")
     cbs = [v for t, v in ev if t == "CB"]
-    h.check("btlink: setTimeout throwing -> open() called at once, cb ok",
-            rc == 0 and final(ev, "LOG") == ["close", "open"] and cbs and cbs[0]["ok"] is True, q(final(ev, "LOG")))
+    h.check("btlink: setTimeout throwing -> open() (cycle + forced) called at once, cb ok",
+            rc == 0 and final(ev, "LOG") == ["close", "open", "open"] and cbs and cbs[0]["ok"] is True,
+            q(final(ev, "LOG")))
+    # open() returns but does nothing (radio stays off): retries every 2 s while isPowerOn() is false
+    deaf = ("var REAL_OPEN = MODS.bluetooth.open, DEAF = %d;\n"
+            "MODS.bluetooth.open = function () { if (DEAF > 0) { DEAF--; BT_LOG.push('noop'); return; } REAL_OPEN(); };\n")
+    rc, ev = h.run(cu, cyc_drv + deaf % 3 + "B.cycle(cb);\nrunTimeouts();\nOUT('L1', BT_LOG.slice(0));\nrunTimeouts();\n"
+                   "OUT('L2', BT_LOG.slice(0));\nrunTimeouts();\nrunTimeouts();\nrunTimeouts();\nrunTimeouts();\n"
+                   "OUT('L3', BT_LOG);\nOUT('P', BT_POWER);\n", app=False, extra=FAKE_BT, label="btretry")
+    dg = json.loads((final(ev, "STORE") or {}).get("claude.chat.bt", "null") or "null") or {}
+    h.check("btlink retry: open() ineffective twice + forced -> retry1 (noop), retry2 real -> radio on, then stop",
+            final(ev, "L1") == ["close", "noop", "noop"] and final(ev, "L2") == ["close", "noop", "noop", "noop"]
+            and final(ev, "L3") == ["close", "noop", "noop", "noop", "open"] and final(ev, "P") == 1,
+            q([final(ev, "L1"), final(ev, "L2"), final(ev, "L3")]))
+    h.check("btlink retry diag: open why 'retry2' n 4, check n 3 power true",
+            (dg.get("open") or {}).get("why") == "retry2" and (dg.get("open") or {}).get("n") == 4
+            and dg.get("check") == {"t": NOW, "n": 3, "power": True}, q(dg))
+    rc, ev = h.run(cu, cyc_drv + deaf % 99 + "B.cycle(cb);\n" + "runTimeouts();\n" * 9 + "OUT('L', BT_LOG);\n",
+                   app=False, extra=FAKE_BT, label="btretrycap")
+    dg = json.loads((final(ev, "STORE") or {}).get("claude.chat.bt", "null") or "null") or {}
+    h.check("btlink retry cap: radio never comes on -> cycle + forced + 3 retries = 5 open() calls, last check recorded",
+            final(ev, "L") == ["close"] + ["noop"] * 5 and dg.get("check") == {"t": NOW, "n": 4, "power": False}
+            and rc == 0, q([final(ev, "L"), dg.get("check")]))
+    rc, ev = h.run(cu, cyc_drv + "BT_POWER = 0;\nOUT('E1', B.ensureOn('hide'));\nOUT('L1', BT_LOG.slice(0));\n"
+                   "OUT('E2', B.ensureOn('exit'));\nOUT('L2', BT_LOG);\n", app=False, extra=FAKE_BT, label="btensure")
+    dg = json.loads((final(ev, "STORE") or {}).get("claude.chat.bt", "null") or "null") or {}
+    h.check("btlink ensureOn: radio off -> open() 'opened' (diag ensure + open why ensure-hide); on -> 'on', no call",
+            final(ev, "E1") == "opened" and final(ev, "L1") == ["open"] and final(ev, "E2") == "on"
+            and final(ev, "L2") == ["open"] and dg.get("ensure") == {"t": NOW, "why": "hide", "power": False, "did": 1}
+            and (dg.get("open") or {}).get("why") == "ensure-hide", q([final(ev, "E1"), final(ev, "E2"), dg]))
+    rc, ev = h.run(cu, cyc_drv + "OUT('E', B.ensureOn('hide'));\n", app=False, label="btensurenone")
+    h.check("btlink ensureOn without require('bluetooth'): 'unknown', nothing written, no throw",
+            final(ev, "E") == "unknown" and "claude.chat.bt" not in (final(ev, "STORE") or {}) and rc == 0)
+    rc, ev = h.run(cu, "SVC.onCreate();\nBT_POWER = 0;\nSVC.onDestory();\nOUT('R', SVC.state.radio);\nOUT('L', BT_LOG);\n"
+                   "BT_LOG = [];\nSVC.onDestory();\nOUT('R2', SVC.state.radio);\nOUT('L2', BT_LOG);\n",
+                   app=False, service=True, extra=FAKE_BT, label="btsvc")
+    h.check("service onDestory: radio off -> btlink.ensureOn('svc') opens it; radio on -> nothing",
+            final(ev, "R") == "opened" and final(ev, "L") == ["open"] and final(ev, "R2") == "on"
+            and final(ev, "L2") == [], q([final(ev, "R"), final(ev, "L")]))
     rc, ev = h.run(cu, cyc_drv + "var W = [];\nvar hd = B.watch(function (s) { W.push(s.connected); });\n"
                    "BT_LINK = 0; BT_LIS[0]({power: 1, link: 0});\nB.unwatch(hd);\nOUT('W', W);\nOUT('NL', BT_LIS.length);\n",
                    app=False, extra=FAKE_BT, label="btwatch")
@@ -1326,6 +1370,18 @@ MODS.bluetooth = {
             final(ev, "PR") == "chat claude" and final(ev, "NL2") == 0
             and chat_of(ev) == [{"t": NOW - 10, "who": "claude", "text": "Sunny, 21 C."}], q(final(ev, "PR")))
 
+    # chat page radio guard: onHide / onExit switch the radio back on when it reads off
+    rc, ev = h.run(cu, chat_life + "BT_POWER = 0;\n%s.onHide();\nOUT('G1', %s.guardResult);\nOUT('L1', BT_LOG.slice(0));\n"
+                   "BT_POWER = 0;\n%s.onExit();\nOUT('G2', %s.guardResult);\nOUT('L2', BT_LOG.slice(0));\n"
+                   "%s.onHide();\nOUT('G3', %s.guardResult);\nOUT('L3', BT_LOG);\n" % (CH, CH, CH, CH, CH, CH),
+                   extra=FAKE_BT, label="chatguard")
+    h.check("chat page onHide/onExit with the radio off -> open() each time; radio on -> no call",
+            final(ev, "G1") == "opened" and final(ev, "L1") == ["open"] and final(ev, "G2") == "opened"
+            and final(ev, "L2") == ["open", "open"] and final(ev, "G3") == "on" and final(ev, "L3") == ["open", "open"],
+            q([final(ev, "G1"), final(ev, "G2"), final(ev, "G3"), final(ev, "L3")]))
+    rc, ev = h.run(cu, chat_life + "%s.onHide();\n%s.onExit();\nOUT('G', %s.guardResult);\n" % (CH, CH, CH),
+                   label="chatguardnone")
+    h.check("chat page guard without require('bluetooth'): 'unknown', no throw", final(ev, "G") == "unknown" and rc == 0)
     # debug footer: newest raw notification
     RAWK = "claude.notif.raw"
     rc, ev = h.run(cu, chat_life, label="chatdbgnone")

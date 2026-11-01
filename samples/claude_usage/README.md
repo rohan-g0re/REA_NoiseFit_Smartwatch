@@ -26,13 +26,13 @@ inside try/catch; missing payload fields render as `--`.
 | `pages/days/days.js` + `.layout.json` | the last 7 days: one tappable row each (weekday + date, tokens, proportional bar), footer `7d 1.3B - WEEK 42%`, "no daily data" when `week.days` is absent |
 | `pages/dayDetail/dayDetail.js` + `.layout.json` | one day: weekday title, Today badge (last row), big token number, date, "% of the week" + bar |
 | `modules/chatStore.js` | chat thread (`claude.chat`, `claude.chat.state`), notification routing `handleAny` (usage first, then You/Claude), `wrap`/`flatten`/`hhmm` display helpers; see Chat |
-| `modules/btlink.js` | Bluetooth Classic off/on (`require('bluetooth').close()/open()`) with a hard 4 s re-open, `getState`, `watch`/`unwatch`; see Chat |
+| `modules/btlink.js` | Bluetooth Classic off/on (`require('bluetooth').close()/open()`) with an unconditional re-open 1.5 s after `close()` plus up to 3 retries while `isPowerOn()` is not true, `ensureOn`, diag key `claude.chat.bt`, `getState`, `watch`/`unwatch`; see Chat |
 | `pages/chat/chat.js` + `.layout.json` | chat thread (11 wrapped lines, scroll, tap for detail), ASK button + Listening overlay, live link line |
 | `pages/chatDetail/chatDetail.js` + `.layout.json` | one message in full, 14 lines per page |
 | `values/strings.json` | `{"app_name": "Claude"}` → `values/strings.bin` (launcher name "Claude"; id stays `com.claude.usage`) |
 | `images/claude_l.png`, `images/claude_s.png` | launcher icon (100x100 RGBA PNG = the Calculator icon's PGF size 0x64 x 0x64: orange #D97757 rounded square, white 8-ray tapered starburst) and the 36x36 header mark `img_logo` on the main page; both made by `tools/make_icon.py` (Pillow, drawn at 4x, LANCZOS downsample; `tools/` is not packaged) |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
-| `test_harness.py` | stdlib jerry harness (below); not packaged. 223 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, compact phone line (partial update, merge, rendering), days/dayDetail pages and navigation, chat store/routing incl. Shortcuts "Show Notification" shapes, raw notification ring, btlink cycle with a fake `bluetooth` module (fallback re-open, busy, failures), chat/chatDetail pages (debug footer), CHAT entry |
+| `test_harness.py` | stdlib jerry harness (below); not packaged. 232 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, compact phone line (partial update, merge, rendering), days/dayDetail pages and navigation, chat store/routing incl. Shortcuts "Show Notification" shapes, raw notification ring, btlink cycle with a fake `bluetooth` module (forced re-open, retries, ensureOn, diag key, busy, failures), chat/chatDetail pages (radio guard, debug footer), CHAT entry |
 
 Payload field names used, all from `scripts/usage_payload.py:169-188`: `v, ts, day, act, today.{tok,sess,cost_cents},
 week.{tok,days}, month.tok, model`, plus the v1 additions `week.pct` (int 0-100 or null), `sess.pct` (5-hour session
@@ -257,7 +257,8 @@ Classic radio off and on again.
 ```
  watch: CHAT pill (main) -> pages/chat -> tap ASK
    |  btlink.cycle(): bluetooth.close() -> link down (<=3 s) -> 0.5 s -> bluetooth.open() -> link up (<=15 s)
-   |                  (hard 4 s fallback open() no matter what; state 'listening' busy 1 -> overlay "Reconnecting...")
+   |                  (open() again 1.5 s after close() no matter what, then up to 3 retries 2 s apart while
+   |                   isPowerOn() is not true; state 'listening' busy 1 -> overlay "Reconnecting...")
    v
  iPhone: HFP link reconnects -> automation "Bluetooth connected" -> Shortcut "Claude Watch"
    |  Dictate Text (owner speaks; overlay "Listening... speak now", 20 s after the link is back)
@@ -304,8 +305,15 @@ Classic radio off and on again.
 * **ASK safety** (`modules/btlink.js`, the launcher's own calls: `systemStorage.setItem('btFlag', 0|1)` +
   `require('bluetooth').close()` / `.open()`, `getLinkState() == 1`, `isPowerOn()`,
   `onStatusChange`/`offStatusChange`, all [C] from launcher bytecode). This toggles the **whole Classic radio**, not
-  one link. (1) Right after `close()` a 4 s timer calls `open()` unless an `open()` already succeeded, whatever the
-  callbacks did. If `setTimeout` throws, `open()` runs at once, and a failed `open()` is retried by that timer.
+  one link. (1) **1.5 s after `close()`** (attempted or thrown) `open()` is called **unconditionally**, whatever the
+  callbacks, waits or the cycle's own `open()` did; a redundant `open()` on a radio that is already on is what the
+  launcher does on every load (`mainWindow.js@0x7d8 +79` [C]). Then every 2 s, up to **3 more** `open()` calls while
+  `isPowerOn()` is not true; a last check 2 s later only records the result. If `setTimeout` throws, these run at
+  once. (1b) `pages/chat` `onHide`/`onExit` and the service's `onDestory`/`onDestroy` call `btlink.ensureOn()`, which
+  calls `open()` when `isPowerOn()` reads false. (1c) Diagnosis: systemStorage `claude.chat.bt` =
+  `{t, close: {t, ok, err}, open: {t, ok, err, why, n}, check: {t, n, power}, ensure: {t, why, power, did}}` (watch
+  secs; `why` = `cycle` / `force` / `retry1..3` / `connect` / `ensure-hide|exit|svc`; `n` = `open()` calls since the
+  last `close()`).
   (2) If `require('bluetooth')` is missing or `getState()` reports an error, the tap shows `BT API unavailable` and
   changes nothing. (3) A tap while a cycle runs is ignored: state `listening` with `busy: 1` younger than 30 s, or
   `btlink.busy()`. A second `cycle()` answers `{ok:false, err:'busy'}`. (4) The link state comes from `getState()`
@@ -459,3 +467,12 @@ the watch.
 2854 B), 5 layouts (`chat.pld` 3810, `chatDetail.pld` 1937, `dayDetail.pld` 1155, `days.pld` 2809, `main.pld` 2697 B),
 icons `images/claude_l.png` 5393 B (100x100) and `images/claude_s.png` 1782 B (36x36); `prc_tool list`: names known
 21/21 in all 3 locales. Harness: **HARNESS PASS, 173 checks**. Not yet installed on the watch.
+
+## Built artifact (compact phone line, radio re-open guarantees, Shortcuts shapes, 2026-11-01)
+
+Same command -> `out/com.claude.usage.prc` (= `out/app.prc`): sha1 `1355d30c9837c2f63df307459fdea535cb41afd9`,
+92140 B; 11 snapshots (`modules/btlink.js` 4470, `modules/chatStore.js` 5018, `modules/usageStore.js` 9576,
+`pages/chat/chat.js` 10158, `pages/main/main.js` 8368, `pages/days/days.js` 3838, `service/usageService.js` 3146 B;
+others unchanged), `chat.pld` 3968 B (ASK button 50 px high, `lbl_phase` y 440, `lbl_dbg1/2` y 460/478);
+`prc_tool list`: names known 21/21 in all 3 locales. Harness: **HARNESS PASS, 232 checks**. Not yet installed on the
+watch.

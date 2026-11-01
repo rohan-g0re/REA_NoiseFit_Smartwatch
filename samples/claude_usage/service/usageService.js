@@ -26,12 +26,14 @@
 // Chat: every notification goes through modules/chatStore.handleAny(ev, store, ctx), which runs the usage handler
 // above first, unchanged, and only when that says 'unparsed' / 'not claude' stores 'You' / 'Claude' notifications
 // in the chat thread (systemStorage 'claude.chat').  Without chatStore the usage handler is called directly.
+// Radio guard: onDestory/onDestroy load modules/btlink lazily and call ensureOn('svc') -- open() when the Bluetooth
+// Classic radio reads off, so a service stop in the middle of an ASK cycle cannot leave it off.
 (function () {
   var store = null;
   var chat = null;             // modules/chatStore (optional)
   var sub = null;              // the exact object given to subscribeMsg; unsubscribeMsg needs it (reads .protype) [C]
   var notif = null;            // the exact object given to system.notification.onNotification (offNotification needs it)
-  var state = { lastResult: '', lastReply: null, count: 0, notifResult: '', notifCount: 0 };
+  var state = { lastResult: '', lastReply: null, count: 0, notifResult: '', notifCount: 0, radio: '' };
 
   function log(s) {
     try { console.log('claude.usage.svc: ' + s); } catch (e) {}
@@ -133,6 +135,17 @@
     }
   }
 
+  function radioGuard() {
+    var m = null, names = ['modules/btlink', '../modules/btlink'], i;
+    for (i = 0; i < names.length; i++) {
+      try { m = require(names[i]); } catch (e) { m = null; }
+      if (m && typeof m.ensureOn === 'function') {
+        try { state.radio = m.ensureOn('svc'); } catch (e2) { state.radio = 'failed'; }
+        return;
+      }
+    }
+  }
+
   function argOf(a) {
     try { if (a && typeof a === 'object' && a.arg !== undefined) { return a.arg; } } catch (e) {}
     return a;
@@ -150,9 +163,11 @@
     },
     onDestory: function () {
       try { unsubscribe(); unlistenNotif(); heartbeat(false, 'destroy'); } catch (e) {}
+      try { radioGuard(); } catch (e1) {}
     },
     onDestroy: function () {
       try { unsubscribe(); unlistenNotif(); heartbeat(false, 'destroy'); } catch (e) {}
+      try { radioGuard(); } catch (e1) {}
     }
   };
   return module.exports;

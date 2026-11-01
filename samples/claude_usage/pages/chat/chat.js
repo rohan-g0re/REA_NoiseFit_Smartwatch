@@ -12,9 +12,10 @@
 //
 // ASK (btn_ask): modules/btlink.cycle(cb) switches the watch's Bluetooth Classic radio off and on again
 // (require('bluetooth').close()/open(), the launcher's own BT toggle); the HFP link reconnecting fires the owner's
-// iPhone automation "Bluetooth connected -> run Shortcut Claude Watch".  Safety: (1) btlink re-opens the radio with a
-// hard 4 s fallback timer whatever happens; (2) if require('bluetooth') is missing or getState() reports an error, the
-// tap shows "BT API unavailable" and does nothing else; (3) a tap while a cycle runs (state phase 'listening' with
+// iPhone automation "Bluetooth connected -> run Shortcut Claude Watch".  Safety: (1) btlink calls open() 1.5 s after
+// close() whatever happens, then retries open() up to 3x at 2 s while isPowerOn() is not true, and onHide/onExit call
+// btlink.ensureOn() (open() when isPowerOn() reads false); (2) if require('bluetooth') is missing or getState()
+// reports an error, the tap shows "BT API unavailable" and does nothing else; (3) a tap while a cycle runs (state phase 'listening' with
 // busy 1 and younger than BUSY_S, or btlink.busy()) is ignored.  Phase: 'listening' busy 1 at the tap (overlay
 // "Reconnecting..."), then 'listening' busy 0 with t = cycle end (overlay "Listening... / speak now" for LISTEN_S);
 // a 'You' notification (phase 'waiting') or 'Claude' ('answered') closes it, and so does a tap on it once the cycle
@@ -231,6 +232,7 @@
     lastNav: null,
     navT: 0,
     askT: 0,
+    guardResult: '',
     view: view,
     dbgText: dbgText,
     linkText: linkText,
@@ -260,7 +262,9 @@
       } catch (e2) { this.notifCheck = null; }
     },
     onResume: function () { this.refresh(); },
-    onHide: function () { this.stopTicker(); this.stopNotifCheck(); this.unlistenNotif(); this.unwatchLink(); },
+    onHide: function () {
+      this.stopTicker(); this.stopNotifCheck(); this.unlistenNotif(); this.unwatchLink(); this.radioGuard('hide');
+    },
     onExit: function () {
       this.stopTicker();
       this.stopNotifCheck();
@@ -268,7 +272,15 @@
       this.unwatchLink();
       this.unwatchStore();
       this.loaded = false;
+      this.radioGuard('exit');
       try { if (touch) { touch.PageTouchUninit(this); } } catch (e) {}
+    },
+    // leaving the page: switch the Classic radio back on if it reads off (an ASK cycle cut short, a lost timer)
+    radioGuard: function (why) {
+      var r = '';
+      try { if (BT && typeof BT.ensureOn === 'function') { r = BT.ensureOn(why); } } catch (e) { r = 'failed'; }
+      this.guardResult = r;
+      return r;
     },
     tick: function () {
       this.ticks++;
