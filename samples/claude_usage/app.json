@@ -9,7 +9,7 @@
     "min": "2",
     "target": "2"
   },
-  "icon": "usage_l.png",
+  "icon": "claude_l.png",
   "service": [
     {
       "path": "service/usageService.js",

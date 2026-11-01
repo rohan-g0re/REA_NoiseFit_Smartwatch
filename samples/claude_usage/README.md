@@ -29,7 +29,8 @@ inside try/catch; missing payload fields render as `--`.
 | `modules/btlink.js` | Bluetooth Classic off/on (`require('bluetooth').close()/open()`) with a hard 4 s re-open, `getState`, `watch`/`unwatch`; see Chat |
 | `pages/chat/chat.js` + `.layout.json` | chat thread (11 wrapped lines, scroll, tap for detail), ASK button + Listening overlay, live link line |
 | `pages/chatDetail/chatDetail.js` + `.layout.json` | one message in full, 14 lines per page |
-| `values/strings.json` | `{"app_name": "Claude Usage"}` → `values/strings.bin` |
+| `values/strings.json` | `{"app_name": "Claude"}` → `values/strings.bin` (launcher name "Claude"; id stays `com.claude.usage`) |
+| `images/claude_l.png`, `images/claude_s.png` | launcher icon (100x100 RGBA PNG = the Calculator icon's PGF size 0x64 x 0x64: orange #D97757 rounded square, white 8-ray tapered starburst) and the 36x36 header mark `img_logo` on the main page; both made by `tools/make_icon.py` (Pillow, drawn at 4x, LANCZOS downsample; `tools/` is not packaged) |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
 | `test_harness.py` | stdlib jerry harness (below); not packaged. 173 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, days/dayDetail pages and navigation, chat store/routing, btlink cycle with a fake `bluetooth` module (fallback re-open, busy, failures), chat/chatDetail pages, CHAT entry |
 
@@ -45,7 +46,9 @@ Percentages are rounded and clamped to 0..100 on the watch; null/absent -> `--`.
 runtime with `rect:{x,y,width,height}`), `lbl_d0..lbl_d6` (weekday initials), `lbl_footer`, `lbl_wait`, `lbl_wait2`,
 `lbl_week` ("WEEK 42%", "WEEK ~83%" for `psrc` budget, "WEEK --"; amber >= 90 %), `lbl_sess` ("5h 12%", hidden when `sess.pct` is absent),
 `trk_week` (330x14 track at 40,302), `fill_week` (accent, width = round(330 * pct / 100), hidden below 2 px), `lbl_go`
-(">" hint), `btn_week` (transparent button 24,258 362x174 over the week row and bars, `bindtap: onWeekTap`).
+(">" hint), `btn_week` (transparent button 24,258 362x174 over the week row and bars, `bindtap: onWeekTap`),
+`img_logo` (imagebox 66,31 36x36, `images/claude_s.png`, static), `chat_bg` + `lbl_chat` ("CHAT" pill 135,462 140x34)
+and `btn_chat` (transparent button 110,456 190x46, `bindtap: onChatTap` -> `pages/chat/chat`); the footer sits at y 434.
 
 `pages/days` ids: `lbl_title`, `lbl_back` ("<"), `rowbg_0..6` (#161616 row panels at y = 84 + 52 i, h 48),
 `lbl_day_0..6` ("Mon 26", today's = "Sun 01 *" in accent), `bar_0..6` (x 156, h 10, width = round(96 * day / max),
@@ -276,7 +279,7 @@ assumption as the rest of the app); whether a second `onStatusChange` listener r
 ```
 python scripts/app_build.py samples/claude_usage          # agent F's builder; output in samples/claude_usage/out/
 python -I scripts/pld_tool.py build samples/claude_usage/pages/main/main.layout.json /tmp/main.pld   # layout only
-python -I scripts/pld_tool.py icon usage /tmp/usage_l.png                                           # icon only
+python -I samples/claude_usage/tools/make_icon.py                                                  # icon only
 ```
 
 ### Build contract (for `scripts/app_build.py`)
@@ -289,7 +292,7 @@ python -I scripts/pld_tool.py icon usage /tmp/usage_l.png                       
 | `pages/main/main.layout.json` | `pages/main/main.pld` | `pld_tool.build_pld_from_json(path) -> bytes` |
 | `values/strings.json` | `values/strings.bin` | `prc_tool.build_strings(json.load(f)) -> bytes` (djb2-xor key table, docs/watch-app-api.md §8) |
 | `values/fonts.xml` | `values/fonts.xml` | bytes verbatim |
-| *(generated)* | `images/usage_l.png` (= `images/` + app.json `icon`) | `pld_tool.icon_png("usage") -> bytes` (100x100 RGBA PNG). Generic rule: if `images/<icon>` exists in the sample dir use that file, else `icon_png(<last dot-part of app id>)` |
+| `images/claude_l.png` (app.json `icon`), `images/claude_s.png` | same names | bytes verbatim (100x100 / 36x36 RGBA PNG from `tools/make_icon.py`; until 2026-11-01 the icon was the generated `usage_l.png` = `pld_tool.icon_png("usage")`, which rendered on the watch). Generic rule: if `images/<icon>` exists in the sample dir use that file, else `icon_png(<last dot-part of app id>)` |
 | `README.md`, `test_harness.py`, `out/`, `*.layout.json`, `strings.json` | — | not packaged |
 
 Generic rule that covers both samples: every `*.js` → snapshot at the same relative path; every `X.layout.json` →
@@ -394,3 +397,14 @@ names known 9/9 in all 3 locales. Harness: **HARNESS PASS, 81 checks**. Not yet 
 Harness: **HARNESS PASS, 127 checks** (46 new: notification pct/Days parser, week.psrc budget "~83%", usageFmt helpers, weekly-limit row, tap
 -> navigateTo, days rows/bars/taps/back/empty/redraw, detail index sources/badge/share/back). Not yet installed on
 the watch.
+
+## Built artifact (chat + Claude icon, 2026-11-01)
+
+`python -I -X utf8 scripts/app_build.py samples/claude_usage --jerry-snapshot <jerry17_build/jerry-snapshot.cmd>` ->
+`out/com.claude.usage.prc` (= `out/app.prc`): sha1 `012d631c8982c6429f49040831a86f66814a1ea5`, 71952 B; 11 snapshots
+(`app.js` 3102, `modules/btlink.js` 3096, `modules/chatStore.js` 4354, `modules/usageFmt.js` 2938,
+`modules/usageStore.js` 6160, `pages/chat/chat.js` 8960, `pages/chatDetail/chatDetail.js` 3408,
+`pages/dayDetail/dayDetail.js` 3722, `pages/days/days.js` 3812, `pages/main/main.js` 8094, `service/usageService.js`
+2854 B), 5 layouts (`chat.pld` 3810, `chatDetail.pld` 1937, `dayDetail.pld` 1155, `days.pld` 2809, `main.pld` 2697 B),
+icons `images/claude_l.png` 5393 B (100x100) and `images/claude_s.png` 1782 B (36x36); `prc_tool list`: names known
+21/21 in all 3 locales. Harness: **HARNESS PASS, 173 checks**. Not yet installed on the watch.
