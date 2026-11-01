@@ -12,6 +12,8 @@ Usage:
     python -I scripts/pld_tool.py dump FILE.pld            # -> layout JSON on stdout (round-trips through build)
     python -I scripts/pld_tool.py build LAYOUT.json OUT.pld
     python -I scripts/pld_tool.py icon {usage|hello} OUT.png [SIZE]   # generated 100x100 RGBA PNG app icon
+    python -I scripts/pld_tool.py icon-pgf {usage|hello|IN.png} OUT [SIZE]   # same as fmt-1 PGF (optional; app_build
+                                                           # keeps PNG icons, which render on the watch)
     python -I scripts/pld_tool.py --selftest               # round-trips every .pld in the watch dump (if present)
                                                            # and always checks a built minimal layout parses back
 
@@ -32,6 +34,7 @@ Layout JSON (what `build` reads, what `dump` writes):
 Python API:
     from pld_tool import build_pld_from_json, build_pld, parse_pld, dump_json, icon_png
     build_pld_from_json(path_or_dict) -> bytes      parse_pld(bytes) -> widget dict      icon_png("usage") -> bytes
+    icon_pgf("usage" | png_bytes) -> fmt-1 PGF bytes (optional, not used by app_build)   pgf_decode(bytes) -> (info, raw)
 """
 import json
 import os
@@ -416,8 +419,182 @@ def icon_png(kind="usage", size=100):
     return png_rgba(size, size, rows)
 
 
+# -------------------------------------------------------------------------------------------- PGF icon (optional)
+# Ported from cloud/run10 (session A) app_build.py/prc_tool.py, commits e03fdce/951af60.  NOT wired into app_build:
+# app_build ships the icon as a real PNG and that PNG rendered on the real watch [C].  Every built-in icon is PGF,
+# so icon_pgf() is here for a fidelity experiment; whether the firmware draws *our* PGF is untested on-device [?].
+#
+# PGF ("PGF\0" image, docs/prc-format.md section 7), little-endian:
+#   "PGF\0" | 16 x 00 | u32 n_frames (=1) | u32 frame_off (=28) | frame @28:
+#   u16 w | u16 h | u16 stride | u8 fmt | u8 lz4 | [u16 ncolors if fmt in (4, 6)] | u32 raw_size
+#   | [u32 lz4_size if lz4] | data (LZ4 *block*, no frame header, if lz4) ; raw = stride*h pixels + ncolors*4 palette
+#   fmt 1 = 32-bit B,G,R,A (premultiplied), fmt 6 = 8-bit index + ARGB palette, fmt 4 = indexed, opaque palette.
+#   stride = align16(w) * bytes-per-pixel.
+#   [C: all 558 PGF blobs in the 4 pulled .prc have n_frames 1 @28; counts fmt6 539, fmt1 12, fmt4 7; the one
+#   uncompressed fmt-1 blob (Timer images/sure_butn.png, 280x80) re-encodes byte-exact with pgf_argb8888().]
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PGF_MAGIC = b"PGF\0"
+
+
+def png_decode(data):
+    """Minimal PNG decoder -> (w, h, RGBA bytes, rows top-down).  8-bit RGB (colour type 2) or RGBA (6),
+    non-interlaced, all five filter types.  Anything else raises PldError."""
+    if data[:8] != PNG_MAGIC:
+        raise PldError("not a PNG")
+    pos, ihdr, idat = 8, None, bytearray()
+    while pos + 12 <= len(data):
+        n, typ = struct.unpack_from(">I4s", data, pos)
+        body = data[pos + 8:pos + 8 + n]
+        if len(body) != n or pos + 12 + n > len(data):
+            raise PldError("PNG: truncated %r chunk" % typ)
+        if zlib.crc32(typ + body) & 0xffffffff != struct.unpack_from(">I", data, pos + 8 + n)[0]:
+            raise PldError("PNG: bad CRC in %r chunk" % typ)
+        pos += 12 + n
+        if typ == b"IHDR":
+            ihdr = struct.unpack(">IIBBBBB", body)
+        elif typ == b"IDAT":
+            idat += body
+        elif typ == b"IEND":
+            break
+    if ihdr is None:
+        raise PldError("PNG: no IHDR")
+    w, h, depth, ctype, comp, flt, interlace = ihdr
+    if depth != 8 or ctype not in (2, 6) or interlace or comp or flt:
+        raise PldError("PNG: only 8-bit RGB/RGBA, non-interlaced is supported (depth %d, colour type %d, "
+                       "interlace %d)" % (depth, ctype, interlace))
+    if not w or not h or w > 0xffff or h > 0xffff:
+        raise PldError("PNG: bad size %dx%d" % (w, h))
+    raw = zlib.decompress(bytes(idat))
+    bpp = 4 if ctype == 6 else 3
+    rl = w * bpp
+    if len(raw) < h * (rl + 1):
+        raise PldError("PNG: IDAT holds %d bytes, need %d" % (len(raw), h * (rl + 1)))
+    prev, out = bytearray(rl), bytearray()
+    for y in range(h):
+        ft = raw[y * (rl + 1)]
+        cur = bytearray(raw[y * (rl + 1) + 1:(y + 1) * (rl + 1)])
+        if ft == 1:
+            for i in range(bpp, rl):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xff
+        elif ft == 2:
+            for i in range(rl):
+                cur[i] = (cur[i] + prev[i]) & 0xff
+        elif ft == 3:
+            for i in range(rl):
+                cur[i] = (cur[i] + ((cur[i - bpp] if i >= bpp else 0) + prev[i]) // 2) & 0xff
+        elif ft == 4:
+            for i in range(rl):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                cur[i] = (cur[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 0xff
+        elif ft != 0:
+            raise PldError("PNG: bad filter type %d on row %d" % (ft, y))
+        if bpp == 3:
+            rgba = bytearray(w * 4)
+            rgba[0::4], rgba[1::4], rgba[2::4] = cur[0::3], cur[1::3], cur[2::3]
+            rgba[3::4] = b"\xff" * w
+            out += rgba
+        else:
+            out += cur
+        prev = cur
+    return w, h, bytes(out)
+
+
+def rgba_to_bgra_premul(rgba):
+    """Straight-alpha RGBA -> B,G,R,A with premultiplied colour.  The vendor PGFs are premultiplied: run 10 found no
+    colour byte > alpha in any semi-transparent pixel/palette entry of the 559 on-watch PGFs [C, cloud/run10];
+    pld_tool --selftest re-checks the 12 fmt-1 blobs."""
+    out = bytearray(len(rgba))
+    for i in range(0, len(rgba), 4):
+        r, g, b, a = rgba[i:i + 4]
+        if a != 255:
+            r, g, b = (r * a + 127) // 255, (g * a + 127) // 255, (b * a + 127) // 255
+        out[i:i + 4] = bytes((b, g, r, a))
+    return bytes(out)
+
+
+def pgf_argb8888(w, h, bgra):
+    """Uncompressed fmt-1 PGF from w*h*4 bytes (B,G,R,A per pixel, rows top-down); stride = align16(w)*4."""
+    if len(bgra) != w * h * 4:
+        raise PldError("pgf: need w*h*4 bytes")
+    stride = (w + 15) // 16 * 16 * 4
+    rows = bytearray()
+    for y in range(h):
+        rows += bgra[y * w * 4:(y + 1) * w * 4] + bytes(stride - w * 4)
+    return (PGF_MAGIC + bytes(16) + struct.pack("<II", 1, 28)
+            + struct.pack("<HHHBBI", w, h, stride, 1, 0, len(rows)) + bytes(rows))
+
+
+def lz4_block_decompress(src, rawlen):
+    """LZ4 block format (no frame header), as used by compressed PGF frames."""
+    i, out = 0, bytearray()
+    while i < len(src):
+        t = src[i]
+        i += 1
+        ll = t >> 4
+        if ll == 15:
+            while True:
+                x = src[i]
+                i += 1
+                ll += x
+                if x != 255:
+                    break
+        out += src[i:i + ll]
+        i += ll
+        if i >= len(src):
+            break
+        off = src[i] | (src[i + 1] << 8)
+        i += 2
+        ml = t & 15
+        if ml == 15:
+            while True:
+                x = src[i]
+                i += 1
+                ml += x
+                if x != 255:
+                    break
+        for _ in range(ml + 4):
+            out.append(out[-off])
+    if len(out) != rawlen:
+        raise PldError("lz4: got %d bytes, expected %d" % (len(out), rawlen))
+    return bytes(out)
+
+
+def pgf_decode(b):
+    """PGF bytes -> (info dict, raw) ; raw = stride*h pixel bytes (+ ncolors*4 palette bytes for fmt 4/6)."""
+    if b[:4] != PGF_MAGIC:
+        raise PldError("not a PGF")
+    nfr, fo = struct.unpack_from("<II", b, 20)
+    w, h, stride, fmt, comp = struct.unpack_from("<HHHBB", b, fo)
+    p, ncol = fo + 8, 0
+    if fmt in (4, 6):
+        ncol = struct.unpack_from("<H", b, p)[0]
+        p += 2
+    raw_size = struct.unpack_from("<I", b, p)[0]
+    p += 4
+    if comp:
+        csz = struct.unpack_from("<I", b, p)[0]
+        raw = lz4_block_decompress(b[p + 4:p + 4 + csz], raw_size)
+    else:
+        raw = b[p:p + raw_size]
+    return {"frames": nfr, "w": w, "h": h, "stride": stride, "fmt": fmt, "lz4": comp, "ncolors": ncol}, raw
+
+
+def icon_pgf(src="usage", size=100):
+    """Launcher icon as an uncompressed fmt-1 PGF.  src = PNG bytes (8-bit RGB/RGBA) or an icon_png() kind name.
+    Optional: app_build keeps PNG icons by default (they render on the watch [C]); this is for a PGF experiment."""
+    png = src if isinstance(src, (bytes, bytearray)) else icon_png(src, size)
+    w, h, rgba = png_decode(bytes(png))
+    return pgf_argb8888(w, h, rgba_to_bgra_premul(rgba))
+
+
 # ------------------------------------------------------------------------------------------------ selftest
-DUMP_ROOT = "/home/user/wd/watch-dump"
+DUMP_ROOT = next((r for r in ("/home/user/wd/watch-dump",
+                              os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "watch-dump"))
+                  if os.path.isdir(r)), "/home/user/wd/watch-dump")
 
 
 def _iter_dump_plbs(root=DUMP_ROOT):
@@ -478,12 +655,55 @@ def selftest():
     w, h, bd, ct = struct.unpack(">IIBB", png[16:26])
     check("icon_png: 100x100 RGBA PNG", png[:8] == b"\x89PNG\r\n\x1a\n" and (w, h, bd, ct) == (100, 100, 8, 6),
           "%d bytes" % len(png))
+    pgf = icon_pgf("usage")
+    info, raw = pgf_decode(pgf)
+    _, _, rgba = png_decode(png)
+    check("icon_pgf: fmt-1 PGF, 1 frame @28, stride align16(w)*4",
+          pgf[:4] == PGF_MAGIC and pgf[4:20] == bytes(16) and info["frames"] == 1 and info["fmt"] == 1
+          and info["lz4"] == 0 and (info["w"], info["h"], info["stride"]) == (100, 100, 448)
+          and len(pgf) == 40 + 448 * 100, "%d bytes" % len(pgf))
+    px = b"".join(raw[y * 448:y * 448 + 400] for y in range(100))
+    check("icon_pgf: pixels = premultiplied B,G,R,A of icon_png", px == rgba_to_bgra_premul(rgba)
+          and all(px[i] <= px[i + 3] and px[i + 1] <= px[i + 3] and px[i + 2] <= px[i + 3]
+                  for i in range(0, len(px), 4)))
     here = os.path.dirname(os.path.abspath(__file__))
     for sample in ("hello_js", "claude_usage"):
         p = os.path.join(here, "..", "samples", sample, "pages", "main", "main.layout.json")
         if os.path.exists(p):
             b = build_pld_from_json(p)
             check("samples/%s layout builds + parses" % sample, parse_pld(b)["type"] == 0x0e, "%d bytes" % len(b))
+    def pgf_checks():
+        """Every fmt-1 PGF in the dump: premultiplied; uncompressed ones re-encode byte-exact."""
+        sys.path.insert(0, here)
+        try:
+            import prc_tool
+        except ImportError:
+            print("(prc_tool not importable: dump PGF checks skipped)")
+            return
+        fmt1 = exact = premul_bad = 0
+        for dp, _, fns in os.walk(DUMP_ROOT):
+            for fn in fns:
+                if not fn.endswith(".prc"):
+                    continue
+                data = open(os.path.join(dp, fn), "rb").read()
+                offs = {(e["off"], e["size"]) for L in prc_tool.parse_prc(data)["locales"] for e in L["entries"]}
+                for off, size in sorted(offs):
+                    blob = data[off:off + size]
+                    if blob[:4] != PGF_MAGIC:
+                        continue
+                    info, raw = pgf_decode(blob)
+                    if info["fmt"] != 1:
+                        continue
+                    fmt1 += 1
+                    w, h, st = info["w"], info["h"], info["stride"]
+                    px = b"".join(raw[y * st:y * st + 4 * w] for y in range(h))
+                    premul_bad += sum(1 for i in range(0, len(px), 4) if max(px[i:i + 3]) > px[i + 3])
+                    if not info["lz4"]:
+                        exact += pgf_argb8888(w, h, px) == blob
+        check("watch-dump fmt-1 PGFs: premultiplied (no colour > alpha)", fmt1 > 0 and premul_bad == 0,
+              "%d blobs, %d bad pixels" % (fmt1, premul_bad))
+        check("watch-dump uncompressed fmt-1 PGF re-encodes byte-exact", exact >= 1, "%d exact" % exact)
+
     if os.path.isdir(DUMP_ROOT):
         n = ok = skipped = 0
         for label, blob in _iter_dump_plbs():
@@ -499,6 +719,7 @@ def selftest():
                 print("  mismatch:", label)
         check("watch-dump layouts round-trip (raw + via JSON)", n > 0 and ok == n - skipped,
               "%d/%d exact, %d unparsed" % (ok, n - skipped, skipped))
+        pgf_checks()
     else:
         print("(watch dump not present at %s: real-layout round trip skipped)" % DUMP_ROOT)
     print("SELFTEST %s (%d failed)" % ("PASS" if not fails else "FAIL", fails))
@@ -519,6 +740,13 @@ def main(argv):
         with open(argv[2], "wb") as f:
             f.write(data)
         print("wrote %s (%d bytes)" % (argv[2], len(data)))
+        return 0
+    if argv[0] == "icon-pgf" and len(argv) in (3, 4):
+        src = open(argv[1], "rb").read() if os.path.isfile(argv[1]) else argv[1]
+        data = icon_pgf(src, int(argv[3]) if len(argv) == 4 else 100)
+        with open(argv[2], "wb") as f:
+            f.write(data)
+        print("wrote %s (%d bytes, fmt-1 PGF)" % (argv[2], len(data)))
         return 0
     if argv[0] == "icon" and len(argv) in (3, 4):
         data = icon_png(argv[1], int(argv[3]) if len(argv) == 4 else 100)
