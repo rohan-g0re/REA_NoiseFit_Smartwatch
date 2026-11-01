@@ -12,6 +12,9 @@
 // Weekly limit: lbl_week "WEEK 42%" / "WEEK --" (week.pct null/absent), fill_week width = pct% of the 330 px track,
 // lbl_sess "5h 12%" (sess.pct) only when present.  Tapping the week area (btn_week, bindtap onWeekTap) opens
 // pages/days/days with pm.navigateTo({url}) (Timer onClickCustomBtn / Calculator tipPress shape, watch-app-api.md 3.1).
+// Chat: the CHAT pill at the bottom (chat_bg + lbl_chat, transparent btn_chat, bindtap onChatTap) opens pages/chat/chat
+// the same way; it is shown in every state (also while waiting for the PC).  The page's fallback notification
+// listener routes through modules/chatStore.handleAny (usage first, unchanged; then 'You' / 'Claude' -> chat thread).
 (function () {
   var KEY = 'claude.usage.last';
   var HEARTBEAT_KEY = 'claude.usage.svc';
@@ -29,6 +32,7 @@
   var BAR_X0 = 43, BAR_PITCH = 48, BAR_W = 36, BAR_BOTTOM = 402, BAR_MAX = 70, BAR_MIN = 2;
   var TRK_X = 40, TRK_Y = 302, TRK_W = 330, TRK_H = 14;   // weekly-limit track (trk_week); fill_week = pct% of it
   var DAYS_URL = 'pages/days/days';
+  var CHAT_URL = 'pages/chat/chat';
   var NAV_GAP_MS = 800;                   // ignore a second tap this soon after a navigation (double push) [I]
   var DAY_LETTERS = 'SMTWTFS';
   var DATA_IDS = ['lbl_header', 'dot_live', 'lbl_big', 'lbl_caption', 'tile_1', 'tile_2', 'tile_3',
@@ -117,6 +121,7 @@
   function view(rec, nowMs) {
     var out = {}, i, p, t, w, age, now, clockOk, d, watchDay, fresh, stale, late, newDay, numCol, cap, foot;
     var days, max, h, ok, v3, l3, pct, spct, fw;
+    out.chat_bg = show({}); out.lbl_chat = show({}); out.btn_chat = show({});   // chat entry: always available
     if (!rec) {
       for (i = 0; i < DATA_IDS.length; i++) { out[DATA_IDS[i]] = { hide: true }; }
       out.lbl_wait = { visible: true, value: 'Waiting for PC' };
@@ -333,15 +338,18 @@
     },
     // bindtap of btn_week (transparent button over the weekly-limit row and the 7 bars)
     // [C] Timer mainWindow onTimeBtnClick func@0x370: transitions.appOrPageEnterAnim(true); pm.navigateTo({url, value})
-    onWeekTap: function (e) {
+    onWeekTap: function (e) { this.goTo(e, DAYS_URL); },
+    // bindtap of btn_chat (transparent button over the CHAT pill) -> pages/chat/chat
+    onChatTap: function (e) { this.goTo(e, CHAT_URL); },
+    goTo: function (e, url) {
       var t = 0;
       try { if (e && e.type !== undefined && e.type !== 'tap') { return; } } catch (x0) {}
       try { t = new Date().getTime(); } catch (xt) { t = 0; }
       if (this.navT && t && t - this.navT >= 0 && t - this.navT < NAV_GAP_MS) { return; }
       this.navT = t;
-      this.lastNav = DAYS_URL;
+      this.lastNav = url;
       try { if (transitions) { transitions.appOrPageEnterAnim(true); } } catch (x1) {}
-      try { pm.navigateTo({ url: DAYS_URL }); } catch (x2) {
+      try { pm.navigateTo({ url: url }); } catch (x2) {
         try { console.log('claude.usage: navigateTo failed ' + x2); } catch (x3) {}
       }
     },
