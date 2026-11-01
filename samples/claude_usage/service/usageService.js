@@ -23,8 +23,12 @@
 // Second source: require('system.notification').onNotification({callback}) -> usageStore.handleNotification (iOS
 // Shortcut notification starting with "Claude", parsed into payload v1 with src:'notif'); heartbeat field
 // "n": 1 when that listener is registered (the page registers its own only when it is not).
+// Chat: every notification goes through modules/chatStore.handleAny(ev, store, ctx), which runs the usage handler
+// above first, unchanged, and only when that says 'unparsed' / 'not claude' stores 'You' / 'Claude' notifications
+// in the chat thread (systemStorage 'claude.chat').  Without chatStore the usage handler is called directly.
 (function () {
   var store = null;
+  var chat = null;             // modules/chatStore (optional)
   var sub = null;              // the exact object given to subscribeMsg; unsubscribeMsg needs it (reads .protype) [C]
   var notif = null;            // the exact object given to system.notification.onNotification (offNotification needs it)
   var state = { lastResult: '', lastReply: null, count: 0, notifResult: '', notifCount: 0 };
@@ -38,6 +42,15 @@
     for (i = 0; i < names.length; i++) {
       try { m = require(names[i]); } catch (e) { m = null; }
       if (m && typeof m.handleMessage === 'function') { return m; }
+    }
+    return null;
+  }
+
+  function loadChat() {
+    var m = null, names = ['modules/chatStore', '../modules/chatStore'], i;
+    for (i = 0; i < names.length; i++) {
+      try { m = require(names[i]); } catch (e) { m = null; }
+      if (m && typeof m.handleAny === 'function') { return m; }
     }
     return null;
   }
@@ -63,10 +76,15 @@
   function listenNotif() {
     unlistenNotif();
     if (!store || typeof store.listenNotifications !== 'function') { return; }
+    if (!chat) { chat = loadChat(); }
     try {
       notif = store.listenNotifications(function (ev) {
         state.notifCount++;
-        state.notifResult = store.handleNotification(ev, { holder: state });
+        if (chat) {
+          state.notifResult = chat.handleAny(ev, store, { holder: state });
+        } else {
+          state.notifResult = store.handleNotification(ev, { holder: state });
+        }
       });
     } catch (e) { notif = null; }
   }

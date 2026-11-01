@@ -267,15 +267,16 @@
       return isObj(hb) && hb.n === 1 && typeof hb.t === 'number' && hb.t >= since - 5;
     },
     listenNotif: function () {
-      var that = this, S = null;
+      var that = this, S = null, C = null;
       if (this.notifH) { return; }
       try { S = require('modules/usageStore'); } catch (e) { S = null; }
       if (!S || typeof S.listenNotifications !== 'function') { return; }
+      try { C = require('modules/chatStore'); } catch (e1) { C = null; }
+      if (C && typeof C.handleAny !== 'function') { C = null; }
       try {
         this.notifH = S.listenNotifications(function (ev) {
-          that.notifResult = S.handleNotification(ev, {
-            after: function () { if (!that.storeWatch) { that.refresh(); } }   // onChange redraws otherwise
-          });
+          var ctx = { after: function () { if (!that.storeWatch) { that.refresh(); } } };   // onChange redraws otherwise
+          that.notifResult = C ? C.handleAny(ev, S, ctx) : S.handleNotification(ev, ctx);
         });
       } catch (e2) { this.notifH = null; }
     },
