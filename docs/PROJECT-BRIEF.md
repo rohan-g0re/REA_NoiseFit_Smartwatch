@@ -9,6 +9,12 @@ small pieces of information from his own computer, mainly how much he has been u
 and eventually a watch face with a Claude icon. It is a hobby project to learn how a consumer smartwatch talks to
 its phone app.
 
+Day to day it now runs on just the watch and the iPhone. A small homemade watch app ("Claude") shows the usage numbers
+and a short chat with Claude. Two iPhone Shortcuts feed it: one fetches the usage text and posts a notification, and
+one takes a spoken question, asks the Claude app's own Shortcut action (on Rohan's subscription) and posts the
+answer. NoiseFit, the stock phone app, mirrors those notifications to the watch. The laptop only builds and installs
+the watch app and keeps the usage file up to date. The owner's guide is `docs/claude-watch.md`.
+
 Nothing here targets anyone else's device, account or data. All hardware, accounts and files involved belong to Rohan.
 
 ## How a watch like this works
