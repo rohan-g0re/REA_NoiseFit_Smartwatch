@@ -850,7 +850,7 @@ class Session:
         """service_user_app_install (user_app.py:96-124 + __app_install__ 58-93): push the archive to
         /download/<name>, user_app_install(path, launch), then remove the staged archive (the phone removes it on
         success *and* on failure), then read back svc_user_app_installed_info.
-        The archive container is parsed by watch firmware; ZIP is the best evidence (docs/app-package.md) [I]."""
+        The package is a CR v1 app.prc (docs/app-package.md, docs/prc-format.md) [I]; a ZIP was rejected live with code 2 [C]."""
         remote = f"{APP_STAGING_DIR}/{name}"
         res = {"staged": remote, "push": await self.write_file(remote, data, progress=progress)}
         if not res["push"]["verified"]:
@@ -1403,11 +1403,11 @@ async def _loopback() -> dict:
                     else:
                         rsp(pkt, arg(U32, NEG1))
                 elif fn == "user_app_install":
-                    # fake container: b"PK\x03\x04" + app id. Real container is firmware-defined (ZIP likely [I]).
+                    # fake container: b"CR\x01\x00" + app id (the real package is a CR v1 app.prc; a ZIP was rejected live, code 2).
                     blob = wfs.get(p1)
                     if blob is None:
                         code = 1                          # package not found
-                    elif bytes(blob[:4]) != b"PK\x03\x04":
+                    elif bytes(blob[:4]) != b"CR\x01\x00":
                         code = 2                          # package not valid
                     else:
                         app_id = bytes(blob[4:]).decode()
@@ -1481,8 +1481,8 @@ async def _loopback() -> dict:
     rm_rc = await sess.remove("/user/x/y.txt", timeout=2)
     st_gone = await sess.stat("/user/x/y.txt", timeout=2)
     # apps: install (push to /download + ffi + staged removal + list), bad package, launch, uninstall
-    inst = await sess.install_app(b"PK\x03\x04com.claude.hello", "hello.zip", launch=True)
-    bad = await sess.install_app(b"not-a-zip", "bad.bin")
+    inst = await sess.install_app(b"CR\x01\x00com.claude.hello", "hello.prc", launch=True)
+    bad = await sess.install_app(b"PK\x03\x04com.claude.hello", "hello.zip")   # a ZIP: rejected live with 2
     launch_ok = await sess.app_launch("com.claude.hello", timeout=2)
     launch_bad = await sess.app_launch("com.nope", timeout=2)
     un_ok = await sess.app_uninstall("com.claude.hello", timeout=2)
@@ -1632,7 +1632,7 @@ def selftest() -> int:
     inst = got_e2e["inst"]
     check("loopback install code", (inst["code"], inst["meaning"], inst["ok"]), (0, "success", True))
     check("loopback install staged+verified", (inst["staged"], inst["push"]["verified"]),
-          ("/download/hello.zip", True))
+          ("/download/hello.prc", True))
     check("loopback install list", inst["installed"], [{"id": "com.claude.hello"}])
     check("loopback install bad package", (got_e2e["bad"]["code"], got_e2e["bad"]["meaning"]),
           (2, "package not valid"))
@@ -1690,7 +1690,7 @@ def validate_write_args(ap, a):
         _check_remote(ap, a.remote_path, "rm REMOTE")
     elif a.cmd == "install":
         if len(a.rest) < 2:
-            ap.error("install ARCHIVE [--launch] required (e.g. install build/com.claude.hello.zip --launch)")
+            ap.error("install ARCHIVE [--launch] required (e.g. install samples/hello_js/out/com.claude.hellojs.prc --launch)")
         a.archive = a.rest[1]
         if not os.path.isfile(a.archive):
             ap.error(f"install: archive {a.archive!r} not found")
@@ -1699,9 +1699,9 @@ def validate_write_args(ap, a):
             ap.error(f"install: archive name {base!r} must be [A-Za-z0-9._-] only (it becomes /download/<name>)")
         with open(a.archive, "rb") as f:
             head = f.read(4)
-        if head[:2] != b"PK":
-            print(f"# warning: {base} does not start with 'PK' (not a ZIP). The install container is firmware-defined "
-                  f"and ZIP is only the best evidence [I]; continuing.", file=sys.stderr)
+        if head != b"CR\x01\x00":
+            print(f"# warning: {base} does not start with 'CR' 01 00 (not a CR .prc package). The watch rejected a ZIP "
+                  f"live with code 2; build with scripts/app_build.py (docs/app-package.md). Continuing.", file=sys.stderr)
     elif a.cmd in ("uninstall", "launch"):
         if not a.name or "\0" in a.name:
             ap.error(f"{a.cmd} {'APPID' if a.cmd == 'uninstall' else 'URI'} required")

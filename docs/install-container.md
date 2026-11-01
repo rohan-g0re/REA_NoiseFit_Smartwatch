@@ -195,8 +195,8 @@ locale is enough.
 ## 3. Install commands for the owner (BLE; the watch is `AA:BB:CC:DD:EE:FF`)
 
 The `install` command stages to `/download/<basename>` and calls `user_app_install(path, U32 launch)`
-(`scripts/dfuture_client.py:826-865`). It needs `--i-understand`. If the file does not start with `PK` it only prints
-a warning (`:1702`), so a `.prc` goes through unchanged. Install **without** `--launch` first (flag 0, as in the live
+(`scripts/dfuture_client.py:826-869`). It needs `--i-understand`. If the file does not start with the CR v1 magic
+`43 52 01 00` it prints a warning and continues (`:1702`); a ZIP therefore still goes through, and the watch answers 2. Install **without** `--launch` first (flag 0, as in the live
 probe), so an install failure and a launch failure cannot be confused.
 
 ```
