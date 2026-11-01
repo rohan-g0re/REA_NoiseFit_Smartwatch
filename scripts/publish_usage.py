@@ -12,6 +12,14 @@ Usage:
   python -I scripts/publish_usage.py --validate   # build usage.ics, parse it back, exit !=0 on error
   python -I scripts/publish_usage.py --every 30   # loop, publish every 30 minutes
   python -I scripts/publish_usage.py --print-urls # show stored URLs and exit
+  option: --weekly-budget TOKENS  (fallback for the weekly %, see scripts/claude_limits.py)
+
+usage.txt (5 lines, parsed by the watch app's notification listener; formats in docs/claude-app-design.md 2.3):
+  Today 16.3M tok / 1 sess
+  7d 1.4B tok / 6 sess / 83%          <- " / N%" = % of the weekly plan limit used; omitted when unknown
+  Out 98.6k today
+  Active: yes
+  Days 0 500M 558M 14.5M 37.7M 230M 16.3M   <- 7 daily totals, oldest -> today
 
 State: ~/.rea_watch_gist.json  {"id", "html_url", "raw_json", "raw_txt", "raw_ics"}
 Raw URLs have no commit sha, so they always serve the latest revision
@@ -30,6 +38,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 USAGE_SCRIPT = os.path.join(HERE, "claude_usage.py")
+LIMITS_SCRIPT = os.path.join(HERE, "claude_limits.py")
 STATE = os.path.join(os.path.expanduser("~"), ".rea_watch_gist.json")
 DESC = "REA_Watch Claude usage (auto-updated)"
 # Dropped from the published JSON: local file paths / session ids, scan stats.
@@ -44,11 +53,22 @@ class GhError(RuntimeError):
     pass
 
 
-def load_human():
-    spec = importlib.util.spec_from_file_location("claude_usage", USAGE_SCRIPT)
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.human
+    return mod
+
+
+def load_human():
+    return _load("claude_usage", USAGE_SCRIPT).human
+
+
+def week_days(per_day, today):
+    """7 daily totals, oldest -> today, plus YYYYMMDD of the oldest day."""
+    days = [int((per_day.get((today - dt.timedelta(days=6 - i)).isoformat()) or {}).get("total", 0))
+            for i in range(7)]
+    return days, int((today - dt.timedelta(days=6)).strftime("%Y%m%d"))
 
 
 # ---------------------------------------------------------------- iCalendar
@@ -211,8 +231,8 @@ def validate_ics(text):
 
 # ---------------------------------------------------------------- build/publish
 
-def build():
-    """One log scan (--json); text lines reproduce claude_usage.py's formats."""
+def build(weekly_budget=None):
+    """One log scan (--json); text lines reproduce claude_usage.py's formats, plus the plan-limit % and Days."""
     p = subprocess.run([sys.executable, "-I", USAGE_SCRIPT, "--json"],
                        capture_output=True, text=True)
     if p.returncode != 0:
@@ -220,11 +240,19 @@ def build():
     data = json.loads(p.stdout)
     human = load_human()
     td, wk = data["today"], data["last_7d"]
+    lim = _load("claude_limits", LIMITS_SCRIPT).resolve(wk["total"], weekly_budget)
+    days, day0 = week_days(data.get("per_day") or {}, dt.datetime.now().astimezone().date())
+    wk.update({"days": days, "day0": day0, "pct": lim["week_pct"], "resets": lim["week_resets"],
+               "pct_src": None if lim["week_pct"] is None else
+               ("budget" if lim["source"] == "budget" else "api")})
+    data["session_5h"] = {"pct": lim["session_pct"], "resets": lim["session_resets"]}
     lines = [
         "Today %s tok / %d sess" % (human(td["total"]), td["sessions"]),
-        "7d %s tok / %d sess" % (human(wk["total"]), wk["sessions"]),
+        "7d %s tok / %d sess%s" % (human(wk["total"]), wk["sessions"],
+                                   "" if wk["pct"] is None else " / %d%%" % wk["pct"]),
         "Out %s today" % human(td["output"]),
         "Active: %s" % ("yes" if data["active_now"] else "no"),
+        "Days " + " ".join(human(n) for n in days),
     ]
     short = ("%s/%ss 7d %s%s" % (human(td["total"]), td["sessions"], human(wk["total"]),
                                  " *" if data["active_now"] else ""))[:24]
@@ -233,7 +261,9 @@ def build():
     data["text_short"] = short
     data["text_lines"] = lines
     data["generated"] = data.get("generated") or time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    ics = build_ics(data, lines, short, human)
+    # usage.ics keeps its original 4-line description (no %, no Days line).
+    ics_lines = lines[:1] + ["7d %s tok / %d sess" % (human(wk["total"]), wk["sessions"])] + lines[2:4]
+    ics = build_ics(data, ics_lines, short, human)
     return json.dumps(data, indent=1) + "\n", "\n".join(lines) + "\n", ics
 
 
@@ -312,8 +342,8 @@ def check_ics(ics):
     return errs, stats
 
 
-def run_once(dry):
-    json_text, txt_text, ics = build()
+def run_once(dry, weekly_budget=None):
+    json_text, txt_text, ics = build(weekly_budget)
     if dry:
         print("--- usage.txt ---")
         sys.stdout.write(txt_text)
@@ -350,6 +380,8 @@ def main(argv=None):
                     help="build usage.ics, parse it back, exit non-zero on error")
     ap.add_argument("--every", type=float, metavar="N", help="loop, publishing every N minutes")
     ap.add_argument("--print-urls", action="store_true", help="print stored URLs and exit")
+    ap.add_argument("--weekly-budget", type=int, metavar="TOKENS",
+                    help="fallback weekly token budget for the 7d %% when the OAuth usage endpoint is unavailable")
     a = ap.parse_args(argv)
 
     if a.print_urls:
@@ -363,13 +395,13 @@ def main(argv=None):
         if a.validate:
             return run_validate()
         if not a.every:
-            return run_once(a.dry_run)
+            return run_once(a.dry_run, a.weekly_budget)
         if a.every < 1:
             print("--every must be >= 1 minute", file=sys.stderr)
             return 2
         while True:
             try:
-                run_once(a.dry_run)
+                run_once(a.dry_run, a.weekly_budget)
             except GhError as e:  # keep looping on transient network/gh errors
                 print(str(e), file=sys.stderr)
             sys.stdout.flush()
