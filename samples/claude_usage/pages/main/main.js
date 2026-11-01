@@ -1,7 +1,10 @@
 // com.claude.usage pages/main/main.js -- the single dark screen of docs/claude-app-design.md 5.
 // ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
-// Renders from systemStorage key KEY ({"rx": secs, "p": payload v1}, written by app.js on intent 30001).
+// Renders from systemStorage key KEY ({"rx": secs, "p": payload v1}, written on intent 30001 by
+// service/usageService.js, or by app.js's foreground fallback; both through modules/usageStore.js).
+// Redraws on systemStorage.onChange({key: KEY, callback}) (native form, docs/sdk-modules.md 3.1) so a push the
+// background service stored while this page is open shows up at once; offChange(same object) in onExit.
 // Widget ids are those of main.layout.json; every update goes through this.setData({<id>: {props}}).
 (function () {
   var KEY = 'claude.usage.last';
@@ -161,12 +164,14 @@
 
   Page({
     ticker: null,
+    storeWatch: null,
     lastView: null,
     lastShown: null,
     view: view,
     human: human,
     onLoad: function (o) {
       try { if (touch) { touch.PageTouchInit(this); } } catch (e) {}
+      this.watchStore();
       this.refresh();
     },
     onShow: function () {
@@ -179,7 +184,23 @@
     onHide: function () { this.stopTicker(); },
     onExit: function () {
       this.stopTicker();
+      this.unwatchStore();
       try { if (touch) { touch.PageTouchUninit(this); } } catch (e) {}
+    },
+    // systemStorage.onChange({key, callback}) / offChange(sameObj) [C Timer timing.js +63..75]; e.new_value unused,
+    // refresh() re-reads and re-validates the key itself.
+    watchStore: function () {
+      var that = this, w;
+      if (this.storeWatch) { return; }
+      w = { key: KEY, callback: function (e) { try { that.refresh(); } catch (x) {} } };
+      try {
+        if (typeof systemStorage.onChange === 'function') { systemStorage.onChange(w); this.storeWatch = w; }
+      } catch (e2) { this.storeWatch = null; }
+    },
+    unwatchStore: function () {
+      if (!this.storeWatch) { return; }
+      try { systemStorage.offChange(this.storeWatch); } catch (e) {}
+      this.storeWatch = null;
     },
     stopTicker: function () {
       if (this.ticker !== null && this.ticker !== undefined) {
@@ -187,7 +208,7 @@
       }
       this.ticker = null;
     },
-    // called by onLoad/onShow/the ticker, and by app.js after a new payload was persisted
+    // called by onLoad/onShow/the ticker, the storage watcher, and by app.js after it persisted a payload itself
     refresh: function () {
       var bag, id, one;
       try { bag = view(readStored(), new Date().getTime()); } catch (e) {

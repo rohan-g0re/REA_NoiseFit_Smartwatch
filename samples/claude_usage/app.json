@@ -9,5 +9,11 @@
     "min": "2",
     "target": "2"
   },
-  "icon": "usage_l.png"
+  "icon": "usage_l.png",
+  "service": [
+    {
+      "path": "service/usageService.js",
+      "when": "manual"
+    }
+  ]
 }

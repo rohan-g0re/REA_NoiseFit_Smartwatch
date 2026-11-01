@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Run samples/claude_usage and samples/hello_js as JerryScript snapshots against recording stubs.  Stdlib only.
 
-Each scenario = one `jerry --exec-snapshot prelude --exec-snapshot app.js --exec-snapshot main.js
---exec-snapshot driver` run.  The prelude stubs the PersimWear globals the apps use (App, Page, require, pm, app,
+Each scenario = one `jerry --exec-snapshot prelude [--exec-snapshot modules/usageStore.js glue]
+[--exec-snapshot service/usageService.js glue] [--exec-snapshot app.js --exec-snapshot main.js] --exec-snapshot
+driver` run.  The module snapshot's module.exports is registered as require('modules/usageStore'); the service's
+module.exports becomes SVC.  app.serviceStart is absent (svc_mode 'none', the pre-service scenarios), or starts SVC
+(onCreate once, then onStartCommand(arg), 'run'), or calls fail ('fail'), or does nothing ('silent').
+systemStorage.setItem fires onChange watchers synchronously; setTimeout callbacks run only on runTimeouts().  The prelude stubs the PersimWear globals the apps use (App, Page, require, pm, app,
 systemStorage, setInterval/clearInterval, console) and pins the clock (Date with no arguments = the scenario's
 `now`).  Page({...}) gets a setData that prints its argument; systemStorage is an in-memory map seeded per
 scenario and printed at the end; require('mobileConnection').subscribeMsg records the subscription so the driver
@@ -40,21 +44,31 @@ var NOW_MS = %(now_ms)d;
 Date = function (a) { return arguments.length === 0 ? new RealDate(NOW_MS) : new RealDate(a); };
 Date.UTC = RealDate.UTC; Date.now = function () { return NOW_MS; }; Date.prototype = RealDate.prototype;
 var STORE = %(store)s;
+var WATCH = [];
 var systemStorage = {
   getItem: function (k) { return STORE.hasOwnProperty(k) ? STORE[k] : undefined; },
-  setItem: function (k, v) { OUT('SETITEM', [k, v]); STORE[k] = v; },
-  removeItem: function (k) { delete STORE[k]; }
+  setItem: function (k, v) {
+    var i, ws = WATCH.slice(0);
+    OUT('SETITEM', [k, v]); STORE[k] = v;
+    for (i = 0; i < ws.length; i++) { if (ws[i].key === k) { ws[i].callback({ key: k, new_value: v }); } }
+  },
+  removeItem: function (k) { delete STORE[k]; },
+  onChange: function (w) { OUT('ONCHANGE', w.key); WATCH.push(w); },
+  offChange: function (w) { var i = WATCH.indexOf(w); OUT('OFFCHANGE', i >= 0); if (i >= 0) { WATCH.splice(i, 1); } }
 };
-var SUB = null, A = null, P = null, TIMERS = {}, NEXT_T = 1;
+var module = { exports: {} };
+var SUBS = [], A = null, P = null, TIMERS = {}, TOUTS = {}, NEXT_T = 1, SVC = null, SVC_CREATED = false;
+var SVC_MODE = '%(svc_mode)s';
 var console = { log: function (s) { OUT('LOG', String(s)); }, error: function (s) { OUT('LOG', String(s)); } };
 function setInterval(f, ms) { var id = NEXT_T++; TIMERS[id] = f; OUT('SETINTERVAL', ms); return id; }
 function clearInterval(id) { OUT('CLEARINTERVAL', id); delete TIMERS[id]; }
-function setTimeout(f, ms) { return setInterval(f, ms); }
-function clearTimeout(id) { clearInterval(id); }
+function setTimeout(f, ms) { var id = NEXT_T++; TOUTS[id] = f; OUT('SETTIMEOUT', ms); return id; }
+function clearTimeout(id) { OUT('CLEARTIMEOUT', id); delete TOUTS[id]; }
+function runTimeouts() { var k, t = TOUTS; TOUTS = {}; for (k in t) { if (t.hasOwnProperty(k)) { t[k](); } } }
 var MODS = {
   mobileConnection: {
-    subscribeMsg: function (s) { SUB = s; OUT('SUBSCRIBE', s.reciver); },
-    unsubscribeMsg: function (s) { OUT('UNSUBSCRIBE', s === SUB); SUB = null; },
+    subscribeMsg: function (s) { SUBS.push(s); OUT('SUBSCRIBE', s.reciver); },
+    unsubscribeMsg: function (s) { var i = SUBS.indexOf(s); OUT('UNSUBSCRIBE', i >= 0); if (i >= 0) { SUBS.splice(i, 1); } },
     sendMsg: function (s) { OUT('SENDMSG', s); if (typeof s.success === 'function') { s.success(205); } }
   },
   touch: { PageTouchInit: function () {}, PageTouchUninit: function () {}, PageTouchEvent: function () {} },
@@ -65,7 +79,22 @@ function App(o) { A = o; OUT('APP', o.page); }
 function Page(o) { P = o; o.setData = function (d) { OUT('SETDATA', d); }; }
 var pm = { getPageObject: function () { return P; }, getPageName: function () { return 'pages/main/main'; } };
 var app = { exit: function () { OUT('EXIT', 1); }, getInstance: function () { return A; } };
-function deliver(text) { if (SUB) { SUB.callback(text); } else { OUT('NOSUB', 1); } }
+if (SVC_MODE !== 'none') {
+  app.serviceStart = function (o) {
+    OUT('SERVICESTART', { uri: o.uri, arg: o.arg });
+    if (SVC_MODE === 'silent') { return; }
+    if (SVC_MODE === 'fail' || !SVC) { if (typeof o.fail === 'function') { o.fail({ code: -1 }); } return; }
+    if (!SVC_CREATED) { SVC_CREATED = true; SVC.onCreate(); }
+    SVC.onStartCommand(o.arg);
+    if (typeof o.success === 'function') { o.success(); }
+  };
+  app.serviceStop = function (o) { OUT('SERVICESTOP', o.uri); if (SVC && SVC_CREATED) { SVC_CREATED = false; SVC.onDestory(); } };
+}
+function deliver(text) {
+  var i, s = SUBS.slice(0);
+  if (!s.length) { OUT('NOSUB', 1); return; }
+  for (i = 0; i < s.length; i++) { s[i].callback(text); }
+}
 function tick() { var k; for (k in TIMERS) { if (TIMERS.hasOwnProperty(k)) { TIMERS[k](); } } }
 """
 
@@ -93,11 +122,22 @@ class Harness(object):
             f.write(text)
         return self.snap(p, strict=strict, name=name)
 
-    def run(self, app_dir, driver, store=None, now=NOW, label="x"):
-        pre = self.js("pre_" + label, PRELUDE % {"now_ms": now * 1000, "store": json.dumps(store or {})})
+    def run(self, app_dir, driver, store=None, now=NOW, label="x", svc_mode="none", service=False, app=True):
+        pre = self.js("pre_" + label, PRELUDE % {"now_ms": now * 1000, "store": json.dumps(store or {}),
+                                                 "svc_mode": svc_mode})
         drv = self.js("drv_" + label, driver + "\nOUT('STORE', STORE);\n")
-        snaps = [pre, self.snap(os.path.join(app_dir, "app.js")),
-                 self.snap(os.path.join(app_dir, "pages", "main", "main.js")), drv]
+        snaps = [pre]
+        mod = os.path.join(app_dir, "modules", "usageStore.js")
+        if os.path.exists(mod):
+            snaps += [self.snap(mod), self.js("glue_mod", "MODS['modules/usageStore'] = module.exports;\n"
+                                                          "module = { exports: {} };\n")]
+        if service:
+            snaps += [self.snap(os.path.join(app_dir, "service", "usageService.js")),
+                      self.js("glue_svc", "SVC = module.exports;\nmodule = { exports: {} };\n")]
+        if app:
+            snaps += [self.snap(os.path.join(app_dir, "app.js")),
+                      self.snap(os.path.join(app_dir, "pages", "main", "main.js"))]
+        snaps.append(drv)
         cmd = [self.run_bin]
         for s in snaps:
             cmd += ["--exec-snapshot", s]
@@ -161,6 +201,11 @@ def real_payload(up):
     'today', so this payload is built at time.time() and its scenario runs at ts + 60 s."""
     import time
     from datetime import datetime, timedelta
+    # The jerry host build uses UTC as local time; build the payload's 'day'/'today' in UTC too, or the page sees a
+    # "new day" whenever local and UTC dates differ (e.g. 20:00-24:00 EDT) and shows '--'.
+    if hasattr(time, "tzset"):
+        os.environ["TZ"] = "UTC"
+        time.tzset()
     now = int(time.time())
     today = datetime.fromtimestamp(now).astimezone().date()
     d = lambda back: (today - timedelta(days=back)).isoformat()
@@ -334,7 +379,113 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(q(wire(PAYLOAD))[1:-1]), label="garbage")
     h.check("non-JSON garbage string does not throw", rc == 0)
 
-    # 6. hello_js
+    # 5b. shared store module on its own (modules/usageStore.js, required by app.js and the service)
+    rc, ev = h.run(cu, "var S = MODS['modules/usageStore'];\nOUT('K', [S.KEY, S.APP_ID, S.INTENT_USAGE_UPDATE, "
+                   "S.SERVICE_URI, S.HEARTBEAT_KEY]);\nOUT('V', [S.validPayload(%s), S.validPayload({v: 1}), "
+                   "S.validPayload(null)]);\nOUT('R1', S.handleMessage(%s, null));\nOUT('R2', S.handleMessage('{oops'));\n"
+                   "OUT('R3', S.handleMessage(%s));\nOUT('L', S.loadStored());\n"
+                   % (q(PAYLOAD), q(wire(PAYLOAD)), q(wire(dict(PAYLOAD, ts=NOW - 9999), task_id=5))),
+                   app=False, label="store")
+    h.check("usageStore: exports KEY/APP_ID/intent/SERVICE_URI/HEARTBEAT_KEY",
+            final(ev, "K") == [KEY, "com.claude.usage", 30001, "app://com.claude.usage#service/usageService.js",
+                               "claude.usage.svc"], q(final(ev, "K")))
+    h.check("usageStore: validPayload true/false/false", final(ev, "V") == [True, False, False])
+    rs = [v for t, v in ev if t == "SENDMSG"]
+    h.check("usageStore: handleMessage ok/'bad json'/'older ts' (reply ok 0, no ctx)",
+            final(ev, "R1") == "ok" and final(ev, "R2") == "bad json" and final(ev, "R3") == "older ts"
+            and final(ev, "L") == {"rx": NOW, "p": PAYLOAD} and len(rs) == 1
+            and rs[0]["message"]["data"]["err"] == "older ts" and rs[0]["message"]["taskId"] == 5, q(rs))
+
+    # 6. background service alone (service/usageService.js): boot-style start, deliveries, destroy
+    HB = "claude.usage.svc"
+
+    def hb_writes(ev):
+        return [json.loads(v[1]) for t, v in ev if t == "SETITEM" and v[0] == HB]
+    rc, ev = h.run(cu, "SVC.onCreate(); SVC.onStartCommand('boot');\nOUT('ACTIVE', SUBS.length);\n"
+                   "deliver(%s);\ndeliver(%s);\ndeliver(%s);\nOUT('SVCSTATE', SVC.state);\n"
+                   "SVC.onDestory();\ndeliver(%s);\nOUT('ACTIVE2', SUBS.length);\n"
+                   % (q(wire(PAYLOAD, task_id=21)), q(wire(dict(PAYLOAD, ts=NOW - 9999), task_id=22)),
+                      q(wire({"v": 1})), q(wire(dict(PAYLOAD, ts=NOW - 10)))),
+                   app=False, service=True, label="svc")
+    subs = [v for t, v in ev if t == "SUBSCRIBE"]
+    h.check("svc: onCreate+onStartCommand -> one live subscription reciver 'com.claude.usage'",
+            rc == 0 and final(ev, "ACTIVE") == 1 and subs and all(x == "com.claude.usage" for x in subs))
+    hbs = hb_writes(ev)
+    h.check("svc: heartbeat {t: now, sub: 1, why: 'boot'}, then sub 0 'destroy'",
+            any(x == {"t": NOW, "sub": 1, "why": "boot"} for x in hbs) and hbs
+            and hbs[-1] == {"t": NOW, "sub": 0, "why": "destroy"}, q(hbs))
+    rs = [v for t, v in ev if t == "SENDMSG"]
+    h.check("svc: reply taskId 21 {ok:1,v:1,ts,rx,shown:null,page:'service'}",
+            len(rs) == 2 and rs[0] == {"packageName": "local.control", "sender": "com.claude.usage", "message":
+                                       {"intent": 30001, "taskId": 21, "data": {"ok": 1, "v": 1, "ts": PAYLOAD["ts"],
+                                        "rx": NOW, "shown": None, "page": "service"}}}, q(rs))
+    h.check("svc: older ts with taskId 22 -> {ok:0, err:'older ts'}; invalid ignored",
+            len(rs) == 2 and rs[1]["message"]["taskId"] == 22 and rs[1]["message"]["data"]["err"] == "older ts")
+    st = final(ev, "STORE") or {}
+    h.check("svc: stored record == app.js's {rx, p}; push after onDestory dropped",
+            json.loads(st.get(KEY, "null") or "null") == {"rx": NOW, "p": PAYLOAD} and final(ev, "NOSUB") == 1
+            and final(ev, "ACTIVE2") == 0)
+    sv = final(ev, "SVCSTATE") or {}
+    h.check("svc: state count 3, lastResult 'invalid payload', lastReply 205",
+            sv.get("count") == 3 and sv.get("lastResult") == "invalid payload" and sv.get("lastReply") == 205, q(sv))
+    rc, ev = h.run(cu, "delete MODS['modules/usageStore'];\nSVC.onCreate();\nOUT('ACTIVE', SUBS.length);\n",
+                   app=False, service=True, label="svcnostore")
+    h.check("svc: usageStore not loadable -> no throw, no sub, hb 'nostore'",
+            rc == 0 and final(ev, "ACTIVE") == 0 and hb_writes(ev) == [{"t": NOW, "sub": 0, "why": "nostore"}])
+
+    # 7. app + service together: app starts the service and does not subscribe itself; page redraws on onChange
+    newer2 = dict(PAYLOAD, ts=NOW - 10)
+    rc, ev = h.run(cu, lifecycle + "runTimeouts();\nOUT('APPSUB', A.usageSub);\nOUT('ACTIVE', SUBS.length);\n"
+                   "deliver(%s);\nP.onHide(); P.onExit(); A.onExit({});\nOUT('ACTIVE2', SUBS.length);\n"
+                   "OUT('MARK', 1);\ndeliver(%s);\n" % (q(wire(PAYLOAD, task_id=23)), q(wire(newer2))),
+                   svc_mode="run", service=True, label="svcapp")
+    starts = [v for t, v in ev if t == "SERVICESTART"]
+    h.check("app+svc: onLaunch serviceStart({uri:'app://com.claude.usage#service/usageService.js', arg:'launch'})",
+            bool(starts) and starts[0] == {"uri": "app://com.claude.usage#service/usageService.js", "arg": "launch"},
+            q(starts))
+    h.check("app+svc: 1.5 s heartbeat check -> app not subscribed, one live sub",
+            final(ev, "SETTIMEOUT") == 1500 and final(ev, "APPSUB") is None and final(ev, "ACTIVE") == 1)
+    tags = [t for t, _ in ev]
+    i_set = [i for i, (t, v) in enumerate(ev) if t == "SETITEM" and v[0] == KEY]
+    i_big = [i for i, (t, v) in enumerate(ev) if t == "SETDATA" and v.get("lbl_big", {}).get("value") == "154M"]
+    h.check("app+svc: service-received push redraws page via onChange (154M)",
+            "ONCHANGE" in tags and bool(i_set) and bool(i_big) and i_big[-1] > i_set[0])
+    rs = [v for t, v in ev if t == "SENDMSG"]
+    h.check("app+svc: reply from the service, page 'service', shown null",
+            len(rs) == 1 and rs[0]["message"]["taskId"] == 23 and rs[0]["message"]["data"]["page"] == "service"
+            and rs[0]["message"]["data"]["shown"] is None, q(rs))
+    mark = tags.index("MARK")
+    h.check("app+svc: onExit re-kicks service ('resubscribe'), offChange, 1 sub",
+            starts[-1]["arg"] == "resubscribe" and final(ev, "OFFCHANGE") is True and final(ev, "ACTIVE2") == 1)
+    h.check("app+svc: push after app exit stored by the service, no redraw",
+            json.loads(final(ev, "STORE")[KEY])["p"]["ts"] == NOW - 10 and "SETDATA" not in tags[mark:]
+            and "SETITEM" in tags[mark:])
+
+    # 8. fallbacks: serviceStart fail callback / silent start without heartbeat / stale vs fresh heartbeat
+    rc, ev = h.run(cu, lifecycle + "deliver(%s);\nA.onExit({});\n" % q(wire(PAYLOAD, task_id=24)),
+                   svc_mode="fail", label="svcfail")
+    rs = [v for t, v in ev if t == "SENDMSG"]
+    h.check("fallback: serviceStart fail -> app subscribes, page reply 154M",
+            final(ev, "SUBSCRIBE") == "com.claude.usage" and len(rs) == 1
+            and rs[0]["message"]["data"]["shown"] == "154M" and rs[0]["message"]["data"]["page"] == "pages/main/main"
+            and final(ev, "UNSUBSCRIBE") is True, q(rs))
+    rc, ev = h.run(cu, lifecycle + "OUT('BEFORE', SUBS.length);\nrunTimeouts();\nOUT('AFTER', SUBS.length);\n",
+                   svc_mode="silent", label="svcsilent")
+    h.check("fallback: silent serviceStart, no heartbeat -> app subscribes at 1.5 s",
+            final(ev, "BEFORE") == 0 and final(ev, "AFTER") == 1 and final(ev, "SUBSCRIBE") == "com.claude.usage")
+    rc, ev = h.run(cu, lifecycle + "runTimeouts();\nOUT('AFTER', SUBS.length);\n", svc_mode="silent",
+                   store={HB: q({"t": NOW - 3600, "sub": 1, "why": "launch"})}, label="svcstale")
+    h.check("fallback: stale heartbeat (1 h old) -> app subscribes", final(ev, "AFTER") == 1)
+    rc, ev = h.run(cu, lifecycle + "runTimeouts();\nOUT('AFTER', SUBS.length);\n", svc_mode="silent",
+                   store={HB: q({"t": NOW, "sub": 1, "why": "launch"})}, label="svcfresh")
+    h.check("fresh heartbeat -> app trusts the service, no own sub", final(ev, "AFTER") == 0)
+    rc, ev = h.run(cu, "MODS.mobileConnection.subscribeMsg = function () { throw new Error('x'); };\n"
+                   "SVC.onCreate();\n", app=False, service=True, label="svcthrow")
+    h.check("svc: subscribeMsg throwing -> no exception, hb sub 0 'threw'",
+            rc == 0 and json.loads((final(ev, "STORE") or {}).get(HB, "null") or "null")
+            == {"t": NOW, "sub": 0, "why": "threw"})
+
+    # 9. hello_js
     rc, ev = h.run(os.path.join(SAMPLES, "hello_js"), "A.onLaunch({}); P.onLoad({}); P.onShow(); P.onExit();\n",
                    label="hello")
     h.check("hello_js: App page 'pages/main/main', setData lbl_42 = '42'",

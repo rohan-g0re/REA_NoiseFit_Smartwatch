@@ -1,49 +1,55 @@
-// com.claude.usage app.js -- receiver side of the PC -> watch usage push.  ES5.1 only (JerryScript snapshot v17):
-// var/function, no let/const/arrow/class/template strings.
+// com.claude.usage app.js -- starts the background receiver, falls back to receiving in the foreground.
+// ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
 // Transport (docs/claude-app-design.md 1, docs/sdk-modules.md 2.3): the PC sends app message text
 //   {"intent": 30001, "data": {...payload v1...}, "taskId": -1}
-// to app id 'com.claude.usage'.  require('mobileConnection').subscribeMsg({reciver, callback, fail}) hands the
-// callback that text as ONE string; we JSON.parse it and dispatch on intent ourselves.
-// Valid payloads are persisted (systemStorage, key KEY) as {"rx": <watch secs>, "p": <payload verbatim>} and the
-// visible page is asked to redraw (pm.getPageObject() returns the current page object [C Timer app.js]).
+// to app id 'com.claude.usage'.  The firmware refuses it (sendMsg code 204) unless something subscribed for that
+// reciver is alive, and it does not wake the app.  So the receiver lives in service/usageService.js, which stays up
+// after the app's pages close; validation/persistence/reply are in modules/usageStore.js (shared).
 //
-// Reply (docs/claude-app-design.md 4.4): when the message carries taskId != -1 the PC waits for an answer with the
-// same taskId (scripts/dfuture_client.py Session.app_message / _serve_app_msg match on taskId only).  We answer with
-//   MC.sendMsg({packageName: 'local.control', sender: APP_ID, message: {"intent": 30001, "data": {...}, "taskId": N}})
-// which is the launcher's own reply call (docs/sdk-modules.md 2.4, launcher/app.js@12104); the SDK JSON.stringifies
-// `message` and the firmware wraps it as {from, to:'local.control', body:{tag:'message', content:{app:'local.control',
-// msg: <text>, ...}}} -> phone service msg_send_ubjson.  data = {ok:1, v:1, ts, rx, shown, page} after the payload was
-// persisted and the page's refresh() (setData) returned; {ok:0, v:1, err, rx[, ts]} when a 30001 message is rejected.
+// onLaunch:
+//   1. app.serviceStart({uri:'app://com.claude.usage#service/usageService.js', arg:'launch', success, fail})
+//      (launcher call shape, launcher app.js func@0x3a98 [C]; app.json declares the service with when:"manual").
+//   2. The app does NOT subscribe itself while the service is up (one subscriber per reciver; the firmware may
+//      deliver to both or let the newer subscription replace the older [?]).  It subscribes itself only as a
+//      fallback: app.serviceStart missing or throwing, its fail callback, or no fresh service heartbeat
+//      (systemStorage 'claude.usage.svc' {t, sub:1} with t >= launch - 5 s) 1.5 s after the start call.
+//   The page redraws on systemStorage.onChange('claude.usage.last'), so a push the service stored while the page is
+//   open still shows up at once.
+// onExit: drop the fallback subscription (if any), then app.serviceStart({uri, arg:'resubscribe'}) so the service
+//   re-subscribes and ends up as the only live receiver.  The app never stops the service.
+//
+// Foreground fallback reply (taskId != -1): {ok:1, v:1, ts, rx, shown, page} after the visible page's refresh()
+// returned (shown = the lbl_big string it set), see modules/usageStore.js and README "Reply".
 (function () {
   var APP_ID = 'com.claude.usage';
-  var KEY = 'claude.usage.last';
-  var INTENT_USAGE_UPDATE = 30001;
+  var SERVICE_URI = 'app://' + APP_ID + '#service/usageService.js';
+  var HEARTBEAT_KEY = 'claude.usage.svc';
+  var CHECK_MS = 1500;
+  var store = null;
 
-  function isInt(x) {
-    return typeof x === 'number' && isFinite(x) && Math.floor(x) === x;
+  function log(s) {
+    try { console.log('claude.usage: ' + s); } catch (e) {}
+  }
+
+  function loadStore() {
+    var m = null;
+    try { m = require('modules/usageStore'); } catch (e) { m = null; }
+    if (!m || typeof m.handleMessage !== 'function') { log('usageStore not loadable'); return null; }
+    return m;
   }
 
   function nowSecs() {
     try { return Math.floor(new Date().getTime() / 1000); } catch (e) { return 0; }
   }
 
-  // docs/claude-app-design.md 2 "Reject": v, ts, today.tok, week.tok must be ints and data an object.
-  function validPayload(p) {
-    if (!p || typeof p !== 'object' || p instanceof Array) { return false; }
-    if (!isInt(p.v) || !isInt(p.ts)) { return false; }
-    if (!p.today || typeof p.today !== 'object' || !isInt(p.today.tok)) { return false; }
-    if (!p.week || typeof p.week !== 'object' || !isInt(p.week.tok)) { return false; }
-    return true;
-  }
-
-  function loadStored() {
-    var raw, obj;
-    try { raw = systemStorage.getItem(KEY); } catch (e) { return null; }
-    if (raw === undefined || raw === null || raw === '' || raw === 'undefined') { return null; }
-    try { obj = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e2) { return null; }
-    if (!obj || typeof obj !== 'object' || !validPayload(obj.p)) { return null; }
-    return obj;
+  // Service heartbeat written by usageService.js on every (re)subscribe; true when it is from this launch.
+  function serviceAlive(since) {
+    var raw, hb;
+    try { raw = systemStorage.getItem(HEARTBEAT_KEY); } catch (e) { return false; }
+    if (typeof raw !== 'string' || raw === '' || raw === 'undefined') { return false; }
+    try { hb = JSON.parse(raw); } catch (e2) { return false; }
+    return !!hb && typeof hb === 'object' && hb.sub === 1 && typeof hb.t === 'number' && hb.t >= since - 5;
   }
 
   // Redraw the visible page; returns {shown, page} for the reply.  shown = the big-number string the page just put
@@ -54,7 +60,7 @@
     try { pg = pm.getPageObject(); } catch (e) { pg = null; }
     if (pg && typeof pg.refresh === 'function') {
       try { pg.lastShown = null; } catch (e1) {}
-      try { pg.refresh(); } catch (e2) { try { console.log('claude.usage: refresh failed ' + e2); } catch (e3) {} }
+      try { pg.refresh(); } catch (e2) { log('refresh failed ' + e2); }
       try {
         if (typeof pg.lastShown === 'string') { out.shown = pg.lastShown; }
         else if (inst && typeof inst.lastShown === 'string') { out.shown = inst.lastShown; }   // [I] app.getInstance()
@@ -65,80 +71,67 @@
     return out;
   }
 
-  // Fire-and-forget reply to the phone/PC; never throws.
-  function sendReply(inst, taskId, data) {
-    var MC = null;
-    try { MC = require('mobileConnection'); } catch (e) { MC = null; }
-    if (!MC || typeof MC.sendMsg !== 'function') { return; }
-    try {
-      MC.sendMsg({
-        packageName: 'local.control',          // [C] launcher reply target (docs/sdk-modules.md 2.4)
-        sender: APP_ID,                        // [I] optional "from"; startLocation passes its own app id the same way
-        message: { intent: INTENT_USAGE_UPDATE, data: data, taskId: taskId },
-        success: function (code) { try { if (inst) { inst.lastReply = code; } } catch (e1) {} },   // 205 / 204
-        fail: function (err) {
-          try { if (inst) { inst.lastReply = 'fail'; } console.log('claude.usage: reply fail ' + JSON.stringify(err)); } catch (e2) {}
-        },
-        complete: function () {}
-      });
-    } catch (e3) {
-      try { console.log('claude.usage: sendMsg threw ' + e3); } catch (e4) {}
-    }
+  // Foreground handler (fallback subscription).  Returns 'ok' or a short reason string.
+  function handleMessage(text, inst) {
+    if (!store) { store = loadStore(); }
+    if (!store) { return 'no store'; }
+    return store.handleMessage(text, { holder: inst, after: function () { return notifyPage(inst); } });
   }
 
-  // Returns 'ok', or a short reason string when the message is ignored.  inst = the App object (may be null).
-  function handleMessage(text, inst) {
-    var msg, p, old, rx = nowSecs(), tid = -1, res, r, data;
-    try { msg = typeof text === 'string' ? JSON.parse(text) : text; } catch (e) { return 'bad json'; }
-    if (!msg || typeof msg !== 'object') { return 'not an object'; }
-    if (Number(msg.intent) !== INTENT_USAGE_UPDATE) { return 'other intent'; }
-    if (typeof msg.taskId === 'number' || typeof msg.taskId === 'string') {
-      try { tid = Number(msg.taskId); } catch (e6) { tid = -1; }
+  // app.serviceStart with the launcher's option shape; returns false when the call is unavailable or throws.
+  function startService(arg, onFail) {
+    try {
+      if (typeof app === 'undefined' || !app || typeof app.serviceStart !== 'function') { return false; }
+      app.serviceStart({
+        uri: SERVICE_URI,
+        arg: arg,
+        success: function () {},
+        fail: function (err) {
+          try { log('serviceStart fail ' + JSON.stringify(err)); } catch (e1) {}
+          if (typeof onFail === 'function') { try { onFail(); } catch (e2) {} }
+        }
+      });
+    } catch (e) {
+      log('serviceStart threw ' + e);
+      return false;
     }
-    if (!isInt(tid)) { tid = -1; }               // absent / null / garbage taskId = fire-and-forget
-    p = msg.data;
-    res = 'ok';
-    if (typeof p === 'string') {               // tolerate a double-encoded data field
-      try { p = JSON.parse(p); } catch (e4) { res = 'bad data'; }
-    }
-    if (res === 'ok' && !validPayload(p)) { res = 'invalid payload'; }
-    if (res === 'ok') {
-      old = loadStored();
-      if (old && p.ts < old.p.ts) { res = 'older ts'; }   // out-of-order: keep the newer state
-    }
-    if (res === 'ok') {
-      try {
-        systemStorage.setItem(KEY, JSON.stringify({ rx: rx, p: p }));
-      } catch (e5) {
-        res = 'store failed';
-      }
-    }
-    if (res === 'ok') {
-      r = notifyPage(inst);
-      if (tid !== -1) {
-        sendReply(inst, tid, { ok: 1, v: 1, ts: p.ts, rx: rx, shown: r.shown, page: r.page });
-      }
-    } else if (tid !== -1) {
-      data = { ok: 0, v: 1, err: res, rx: rx };
-      if (p && typeof p === 'object' && isInt(p.ts)) { data.ts = p.ts; }
-      sendReply(inst, tid, data);
-    }
-    return res;
+    return true;
   }
 
   App({
     data: { canAppQuit: 1 },
     page: 'pages/main/main',
-    usageSub: null,
+    usageSub: null,                          // our own (fallback) subscription object, null while the service receives
+    serviceStarted: false,
+    svcCheck: null,
+    launchT: 0,
     lastResult: '',
     lastShown: null,                         // also set by the page via app.getInstance() [I], read as a fallback
     lastReply: null,                         // sendMsg result code of the last reply (205 ok / 204 failed)
     handleMessage: handleMessage,
     onLaunch: function (o) {
       var that = this;
-      var MC = null;
+      store = loadStore();
+      this.launchT = nowSecs();
+      this.serviceStarted = startService('launch', function () { that.subscribeSelf('serviceStart fail'); });
+      if (!this.serviceStarted) { this.subscribeSelf('no serviceStart'); return; }
+      try {
+        this.svcCheck = setTimeout(function () {
+          that.svcCheck = null;
+          if (!serviceAlive(that.launchT)) { that.subscribeSelf('no heartbeat'); }
+        }, CHECK_MS);
+      } catch (e) {
+        this.svcCheck = null;
+        if (!serviceAlive(this.launchT)) { this.subscribeSelf('no timer'); }
+      }
+    },
+    // Idempotent foreground subscription (fallback when the service is not receiving).
+    subscribeSelf: function (why) {
+      var that = this, MC = null;
+      if (this.usageSub) { return; }
       try { MC = require('mobileConnection'); } catch (e) { MC = null; }
       if (!MC || typeof MC.subscribeMsg !== 'function') { return; }
+      log('foreground subscribe (' + why + ')');
       // keep this object: unsubscribeMsg needs the same one (it reads s.protype) [C lib/mobileConnection.js@1968]
       this.usageSub = {
         reciver: APP_ID,
@@ -146,7 +139,7 @@
           try { that.lastResult = handleMessage(text, that); } catch (e2) { that.lastResult = 'error'; }
         },
         fail: function (err) {
-          try { console.log('claude.usage: subscribe fail ' + JSON.stringify(err)); } catch (e3) {}
+          try { log('subscribe fail ' + JSON.stringify(err)); } catch (e3) {}
         }
       };
       try { MC.subscribeMsg(this.usageSub); } catch (e4) { this.usageSub = null; }
@@ -155,9 +148,16 @@
     onHide: function (o) {},
     onExit: function (o) {
       var MC = null;
-      if (!this.usageSub) { return; }
-      try { MC = require('mobileConnection'); MC.unsubscribeMsg(this.usageSub); } catch (e) {}
-      this.usageSub = null;
+      if (this.svcCheck !== null && this.svcCheck !== undefined) {
+        try { clearTimeout(this.svcCheck); } catch (e0) {}
+        this.svcCheck = null;
+      }
+      if (this.usageSub) {
+        try { MC = require('mobileConnection'); MC.unsubscribeMsg(this.usageSub); } catch (e) {}
+        this.usageSub = null;
+      }
+      // hand the reciver back to the service (it re-subscribes in onStartCommand); harmless when it never left
+      if (this.serviceStarted) { startService('resubscribe', null); }
     }
   });
 })();

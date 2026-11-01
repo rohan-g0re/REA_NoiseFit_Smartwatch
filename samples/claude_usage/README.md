@@ -14,8 +14,11 @@ inside try/catch; missing payload fields render as `--`.
 | File | Role |
 |---|---|
 | `app.json` | manifest, same schema as the pulled system apps (`watch-dump/system/apps/*/app.json`): `id, name ("app_name" i18n key), author, vendor, version "v1.0.0", tag, apiLevel {min:"2",target:"2"}, icon` |
-| `app.js` | `App({...})`, first page `pages/main/main`. `onLaunch` subscribes with `require('mobileConnection').subscribeMsg({reciver:'com.claude.usage', callback, fail})` (app.js:137-152); the callback parses the text, keeps only intent 30001, validates (app.js:32-38), drops older `ts`, writes `systemStorage['claude.usage.last'] = JSON.stringify({rx, p})` and calls `pm.getPageObject().refresh()` (`handleMessage`, app.js:90-128; `notifyPage`, app.js:51-66). With `taskId != -1` it then replies (see Reply). `onExit` unsubscribes with the same object |
-| `pages/main/main.js` | `Page({...})`. `view(record, nowMs)` (main.js:87-160) turns the stored record into one `setData` bag keyed by widget id; `refresh()` reads storage and applies it, then `publishShown()` records the `lbl_big` string in `this.lastShown` (and on `app.getInstance()`) for the reply (main.js:191-223). Ticker: `setInterval(refresh, 60000)` in `onShow`, cleared in `onHide`/`onExit` (main.js:171-189). Swipe-right exits like the system apps (`touch.PageTouch*`) |
+| `app.json` service entry | `"service": [{"path": "service/usageService.js", "when": "manual"}]` (same form as Timer's app.json) |
+| `app.js` | `App({...})`, first page `pages/main/main`. `onLaunch` starts the background service with `app.serviceStart({uri:'app://com.claude.usage#service/usageService.js', arg:'launch', success, fail})` and does **not** subscribe itself unless the service is unavailable (see Background service). Its fallback subscription (`subscribeSelf`) hands messages to `usageStore.handleMessage` with an `after` hook that calls `pm.getPageObject().refresh()` (`notifyPage`) so the reply carries `shown`/`page`. `onExit` drops the fallback subscription and re-kicks the service with `arg:'resubscribe'` |
+| `modules/usageStore.js` | shared by app.js and the service (`require('modules/usageStore')`): `validPayload`, `loadStored`, `handleMessage(text, {holder, after})` (parse, keep only intent 30001, validate, drop older `ts`, write `systemStorage['claude.usage.last'] = JSON.stringify({rx, p})`, reply when `taskId != -1`), `sendReply`, constants `KEY`, `APP_ID`, `SERVICE_URI`, `HEARTBEAT_KEY` |
+| `service/usageService.js` | background receiver: `module.exports = {onCreate, onStartCommand(arg), onDestory, onDestroy}`; (re)subscribes `reciver:'com.claude.usage'` on create/start, persists through `usageStore`, replies with `shown:null, page:'service'`, writes the heartbeat `claude.usage.svc` |
+| `pages/main/main.js` | `Page({...})`. `view(record, nowMs)` (main.js:87-160) turns the stored record into one `setData` bag keyed by widget id; `refresh()` reads storage and applies it (also on `systemStorage.onChange({key:'claude.usage.last'})`, registered in `onLoad`, removed in `onExit`), then `publishShown()` records the `lbl_big` string in `this.lastShown` (and on `app.getInstance()`) for the reply (main.js:191-223). Ticker: `setInterval(refresh, 60000)` in `onShow`, cleared in `onHide`/`onExit` (main.js:171-189). Swipe-right exits like the system apps (`touch.PageTouch*`) |
 | `pages/main/main.layout.json` | layout source of `pages/main/main.pld` (built by `scripts/pld_tool.py`): page `main` + 37 sibling widgets at absolute coordinates from design §5.3/§5.4 |
 | `values/strings.json` | `{"app_name": "Claude Usage"}` → `values/strings.bin` |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
@@ -52,6 +55,44 @@ unparseable text get no reply (there is no taskId to answer). `success(code)` st
 [?] whether `sender` is needed or honoured (the launcher omits it; `startLocation` passes its own app id); whether
 `setData` has painted by the time it returns; the format of `pm.getPageName()`.
 
+## Background service
+
+Why: the firmware refuses an app message for an app that is not running (`push_usage_watch.py` log:
+`REFUSED watch rejected app message (code 204)` once the dashboard is closed, `OK sent (205)` while it is open) and
+does not wake the app. A service is the system's way to keep JS alive without a page.
+
+* **Shape** [C]: Timer's `service/timerService.js` (snapshot func@0x30) is
+  `module.exports = {removeCustomData, onCreate, onStartCommand(arg), onDestory /* sic */}`, an IIFE that assigns and
+  returns `module.exports` (the same shape as Calculator's `modules/calcOperation.js`). `usageService.js` copies it
+  and adds `onDestroy` as an alias.
+* **Start** [C call shape]: `app.serviceStart({uri: 'app://<id>#service/<file>.js', arg?, success?, fail?})`. The
+  launcher starts 21 system services at boot from a hard-coded list (`pages/startUpAnima/startUpAnima.js`
+  `openserviehandler` func@0x950 +40..48 and launcher `app.js` func@0xa60 +106: `app.serviceStart(serverarray[i])`
+  with `{uri:'app://com.realthread.Timer#service/timerService.js'}`), Settings' `settingService.js` from launcher
+  `app.js` func@0x5f0 +384, and FindPhone with `{uri, arg:'stop', success, fail}` (launcher `app.js` func@0x3a98 +10..26);
+  `app.serviceStop({uri})` at shutdown/reboot (launcher `app.js` func@0x18c0 +79..99).
+* **`when`**: only `"manual"` is ever seen (Timer, the one system app.json with a service) and the launcher starts even
+  that one itself, so `"manual"` means "started by an explicit `serviceStart`". No `"auto"`/`"boot"` value is known,
+  so we use `"manual"` and **app.js starts it in `onLaunch`** [I].
+* **No double subscription**: app.js waits 1.5 s after `serviceStart`, then reads the heartbeat
+  `claude.usage.svc` = `{"t": secs, "sub": 1|0, "why"}` that the service writes on every (re)subscribe. It subscribes
+  itself only if `app.serviceStart` is missing/throws, its `fail` fires, or no heartbeat with `sub:1` and
+  `t >= launch - 5 s` exists. On `onExit` it unsubscribes that fallback and calls `serviceStart(..., arg:'resubscribe')`
+  so the service (which always unsubscribes its old object and subscribes anew in `onStartCommand`) ends up as the
+  only live receiver, even if the firmware let the app's subscription replace it.
+* **Page**: redraws on `systemStorage.onChange({key:'claude.usage.last', callback})`, so a push the service stored
+  while the dashboard is open shows at once.
+* **Reply from the service**: `{ok:1, v:1, ts, rx, shown:null, page:'service'}` (no page access from a service).
+
+Open [?]: whether a third-party `app.serviceStart` is honoured at all (the shipped callers are the launcher only);
+whether `onStartCommand` runs again for an already-running service (FindPhone's `arg:'stop'` suggests yes); whether
+the service survives `app.exit()` / swipe-exit of its own app (system services run without their apps, so likely
+[I]); whether `require('modules/usageStore')` resolves app-root-relative from `service/` (it does from
+`pages/mainWindow/`, Calculator [C]; the service also tries `'../modules/usageStore'`); whether `system.epush`
+routes a message to a subscriber that is a service rather than an app (the firmware may check "app running", not
+"subscriber exists"). **Not started at boot**: the launcher's boot list is hard-coded, so after a watch reboot the
+dashboard must be opened once before background pushes are accepted again [I].
+
 ## Build
 
 ```
@@ -86,8 +127,7 @@ files = {"app.json": ..., "app.js": snap, "pages/main/main.js": snap,
          "values/fonts.xml": ..., "images/usage_l.png": icon_png("usage")}
 ```
 
-Note: `.gitignore` covers `samples/claude_app/out/` only; `samples/claude_usage/out/` and `samples/hello_js/out/`
-still need an entry (not a file this agent owns).
+Note: `.gitignore` covers `samples/claude_app/out/` only; `samples/claude_usage/out/` is now covered too.
 
 ## Verification done (cloud run 10, no watch)
 
@@ -123,8 +163,9 @@ still need an entry (not a file this agent owns).
   U+2014/U+00B7 is unknown; switch the two constants once checked on the watch.
 * [?] `Date` local time on the watch: "New day" compares the payload `day` with `getFullYear/getMonth/getDate`
   (main.js:106). If the firmware's jerry port returns UTC, New-day flips at UTC midnight instead of local.
-* [?] Message for a non-running app (design §1): the subscription lives only while the app runs; the screen is
-  correct from storage on next start, but pushes while the app is closed may be dropped.
+* [?] Message for a non-running app (design §1): live result was code 204 while the app was closed, so the receiver
+  moved into `service/usageService.js` (see Background service). Untested on the watch whether the firmware accepts
+  pushes for a service-only subscriber, and the service is not restarted after a watch reboot.
 * [I] `pm.getPageObject()` returns the page object whose methods we call (Timer app.js reads `.isBack/.isTiming`
   from it); app.js:43. If it is a different wrapper, the screen still updates on the next 60 s tick/onShow.
 * [?] `systemStorage` survival across reboot is unproven (docs/sdk-modules.md §3.1); the namespace looks global,
@@ -151,3 +192,11 @@ Install (owner, on the laptop, watch connected): `python scripts/dfuture_client.
 `out/com.claude.usage.prc` (= `out/app.prc`): sha1 `f1f581740d477f92839c34d3b3cb666928529809`, 12576 B; snapshots
 JRRY v17 flags 0x100 (`app.js` 3234 B, `pages/main/main.js` 5220 B); `prc_tool list`: names known 7/7 in all 3
 locales. Not yet installed on the watch.
+
+## Built artifact (background service version, 2026-10-31)
+
+`python -I scripts/app_build.py samples/claude_usage --jerry-snapshot <jerry17_build/jerry-snapshot.cmd>` ->
+`out/com.claude.usage.prc` (= `out/app.prc`): sha1 `a8b4bb4bd6ef1376572f1344e7cd63a9b15714c9`, 17656 B; 4 snapshots
+JRRY v17 flags 0x100 (`app.js` 3102 B, `modules/usageStore.js` 2552 B, `pages/main/main.js` 5546 B,
+`service/usageService.js` 2140 B); `prc_tool list`: names known 9/9 in all 3 locales. Harness: **HARNESS PASS,
+63 checks** (21 new: store module, service alone, app + service, fallbacks). Not yet installed on the watch.
