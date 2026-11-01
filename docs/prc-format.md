@@ -12,7 +12,7 @@ Decoded in cloud run 10 from the four containers pulled off the owner's watch (b
 Tooling: `scripts/prc_tool.py` (stdlib only): `list`, `unpack`, `pack`, `build`, `snapinfo`, `hash`, `--selftest`.
 The selftest checks the hash vectors, a synthetic build/unpack/pack, and, for every pulled `.prc` it can find:
 `pack(unpack(x)) == x`, a convention rebuild `== x`, and the ordering/field4 rules for every known name.
-It passes on all four [C] (`scripts/prc_tool.py:997`).
+It passes on all four [C] (`scripts/prc_tool.py:1195`).
 
 Tags: **[C]** confirmed from bytes or code, **[I]** inferred, **[?]** open. `file@N` is a byte offset in that file.
 All integers are little-endian u32.
@@ -94,7 +94,7 @@ field4[next]                = field4[prev] + len(pool_name(prev)) + 1
 ```
 
 [C] It is strictly increasing in body/file order. The deltas minus 1 give the pool-name lengths. Every one of
-the 437 recovered names matches its delta, under this `pool_name` rule (`scripts/prc_tool.py:517`):
+the 635 recovered names matches its delta, under this `pool_name` rule (`scripts/prc_tool.py:715`):
 
 | file kind | pool name | evidence |
 |---|---|---|
@@ -135,7 +135,7 @@ writer needs no change. The check was an ad-hoc script (not committed) that uses
 ## 5. Body ordering (solved, byte-exact)
 
 [C] Pool order is the same as body order. The rules, checked against every known name in all four files by
-`check_conventions` (`scripts/prc_tool.py:858`):
+`check_conventions` (`scripts/prc_tool.py:1056`):
 
 1. **Code files** (`.js/.json/.pld`), sorted by plain byte-wise `strcmp` of the path. So `app.js` comes before `app.json`,
    then `modules/...`, `pages/<p>/<p>.js` before `pages/<p>/<p>.pld`, then `panels/...`, then `service/...` (Timer).
@@ -279,15 +279,15 @@ fonts/<name>.ttf            bundled font (launcher)                           [I
 |---|---|---|
 | Calculator | **28 / 32** | `29ad05c1` (PNG, name len 22, sorts between `images/Fill-6.png` and `images/Path_34201.png`), `0615fa71` (22, between `images/calculator_l.png` and `images/kuang_common.png`), `b3152d4c` (24) and `02ccd7f7` (23) (both between `images/lucency_BG_3.png` and `images/xiaofei.png`). Unreferenced leftover images. |
 | Timer | **35 / 36** | `19cd817a` (PGF, len 33, between `images/timer1_ico.png` and `images/timer2_butn_start.png`) |
-| launcher | **372 / 645** (JS 55/59, PLB 77/77, PGF 236/504) | 273, mostly images; list with `prc_tool.py list` |
-| customPanels | **19 / 26** | 7 images |
+| launcher | **569 / 645** (JS 57/59, PLB 77/77, PGF 431/504) | 76: 73 PGF images, 2 JS snapshots, 1 PNG; list with `prc_tool.py list` |
+| customPanels | **20 / 26** | 6 PGF images |
 
 [C] The run-10 session-A dictionary (`known_names()` in `origin/cloud/run10:scripts/prc_tool.py`, 635 names) names
 **more**: launcher **569/645**, customPanels **20/26** (Calculator 28, Timer 35, the same as here). It has **0
 conflicts** with this file's `KNOWN_NAMES`, and it is a superset of them on all four files. Loaded into this
 `prc_tool`, it passes `check_conventions` (hash, field4 length and sort order) on all four with **0 violations**
-(checked 2026-11-01). It has not been merged into `KNOWN_NAMES` yet, so `prc_tool.py list` still shows 372 for the
-launcher.
+(checked 2026-11-01). It is now merged into `KNOWN_NAMES` (commit `2b9055e`, +198 names); before the merge this
+file had launcher 372 and customPanels 19.
 
 Name recovery: candidate strings from every non-image blob and the SDK modules, combined with directory and
 extension variants (`SCRATCH/A/crack2.py`, `crack3.py`), 2-3-word camelCase combos (`combo.py`, `w3.py`, `w4.py`)
@@ -405,7 +405,7 @@ prc = build_prc(
 ```
 
 Signature: `build_prc(files: dict[str, bytes], locales=("default","en-US","th-TH"),
-per_locale: dict[str, dict[str, bytes]] | None = None) -> bytes` (`scripts/prc_tool.py:753`). It applies the
+per_locale: dict[str, dict[str, bytes]] | None = None) -> bytes` (`scripts/prc_tool.py:951`). It applies the
 rules of sections 2-5 exactly. `prc_tool.py build OUT.prc DIR` does the same from a directory, with `@<locale>/`
 subdirectories as overrides. [I] Mirror the firmware apps for maximum fidelity: compiled `JRRY` JS, `.pld` layouts,
 `values/fonts.xml` + `values/strings.bin` in all three locales. [?] Which of these the loader strictly requires
@@ -418,5 +418,5 @@ subdirectories as overrides. [I] Mirror the firmware apps for maximum fidelity: 
 - [?] PGF: section 7.1 has the container. It is still open whether fmt 4 and fmt 6 differ in anything besides
   palette alpha, and whether the firmware draws a PGF we built. PLB: see `docs/watch-app-api.md` section 5 and
   `scripts/pld_tool.py`.
-- [?] 4 Calculator, 1 Timer, 7 panels and 273 launcher names are still unknown. They are all images except 4
+- [?] 4 Calculator, 1 Timer, 6 panels and 76 launcher names are still unknown. They are all images except 2
   launcher JS files.
