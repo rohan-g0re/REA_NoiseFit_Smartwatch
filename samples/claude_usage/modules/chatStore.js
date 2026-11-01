@@ -9,8 +9,9 @@
 // Storage (systemStorage, global namespace -> 'claude.' prefix):
 //   'claude.chat'        JSON array, oldest first, at most MAX_MSGS of {t: secs, who: 'you'|'claude', text}
 //                        (text trimmed to MAX_TEXT chars; same who+text within DEDUPE_S seconds is dropped).
-//   'claude.chat.state'  JSON {phase: 'idle'|'listening'|'waiting'|'answered', t: secs}
-//                        listening = ASK tapped; waiting = 'You' arrived; answered = 'Claude' arrived.
+//   'claude.chat.state'  JSON {phase: 'idle'|'listening'|'waiting'|'answered', t: secs, busy: 0|1}
+//                        listening = ASK tapped (busy 1 while the Bluetooth off/on cycle runs, then busy 0 and t
+//                        reset when it ended); waiting = 'You' arrived; answered = 'Claude' arrived.
 //
 // Routing (handleAny, used by the service's and the pages' notification callbacks):
 //   1. usageStore.handleNotification(ev, ctx) first, unchanged (the "Claude usage" numbers path).  Any result other
@@ -92,14 +93,16 @@
     var raw, s;
     try { raw = systemStorage.getItem(STATE_KEY); } catch (e) { raw = null; }
     try { s = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e2) { s = null; }
-    if (!s || typeof s !== 'object' || PHASES.indexOf(s.phase) < 0) { return { phase: 'idle', t: 0 }; }
-    return { phase: s.phase, t: isInt(s.t) ? s.t : 0 };
+    if (!s || typeof s !== 'object' || PHASES.indexOf(s.phase) < 0) { return { phase: 'idle', t: 0, busy: 0 }; }
+    return { phase: s.phase, t: isInt(s.t) ? s.t : 0, busy: s.busy === 1 ? 1 : 0 };
   }
 
-  function setState(phase, t) {
+  function setState(phase, t, busy) {
     if (PHASES.indexOf(phase) < 0) { return false; }
     if (!isInt(t)) { t = nowSecs(); }
-    try { systemStorage.setItem(STATE_KEY, JSON.stringify({ phase: phase, t: t })); } catch (e) { return false; }
+    try {
+      systemStorage.setItem(STATE_KEY, JSON.stringify({ phase: phase, t: t, busy: busy ? 1 : 0 }));
+    } catch (e) { return false; }
     return true;
   }
 
