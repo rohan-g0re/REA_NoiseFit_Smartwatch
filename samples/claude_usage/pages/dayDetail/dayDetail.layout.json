@@ -1,0 +1,23 @@
+{
+  "_doc": "Source of pages/dayDetail/dayDetail.pld (com.claude.usage). One day of the last 7: lbl_title weekday ('SUNDAY'), Today badge (badge_bg accent panel + lbl_badge, only for the last row), lbl_big tokens (80 px), lbl_date '2026-11-01', lbl_share '12% of the week' + trk_share/fill_share bar (290 px = 100%). Back: transparent buttons btn_back (top-left '<') and btn_back2 (bottom hint), bindtap onBackTap; swipe right (bindtouch onPageTouch).",
+  "type": "page",
+  "id": "dayDetail",
+  "attrs": {"bindtouch": "onPageTouch"},
+  "props": {"bg": "#ff000000", "rect": [0, 0, 410, 502]},
+  "children": [
+    {"type": "label", "id": "lbl_title", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [80, 34, 250, 32], "text": ""}},
+    {"type": "label", "id": "lbl_back", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 32, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [34, 30, 56, 40], "text": "<"}},
+    {"type": "panel", "id": "badge_bg", "props": {"bg": "#ffd97757", "rect": [150, 84, 110, 34]}},
+    {"type": "label", "id": "lbl_badge", "props": {"bg": "#00d4d0c8", "color": "#ff000000", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [150, 84, 110, 34], "text": "Today"}},
+    {"type": "label", "id": "lbl_big", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 80, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [24, 140, 362, 100], "text": ""}},
+    {"type": "label", "id": "lbl_caption", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [24, 242, 362, 28], "text": "tokens"}},
+    {"type": "label", "id": "lbl_date", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 26, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [24, 290, 362, 32], "text": ""}},
+    {"type": "label", "id": "lbl_share", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 26, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [24, 336, 362, 32], "text": ""}},
+    {"type": "panel", "id": "trk_share", "props": {"bg": "#ff2a2a2a", "rect": [60, 384, 290, 12]}},
+    {"type": "panel", "id": "fill_share", "props": {"bg": "#ffd97757", "rect": [60, 384, 2, 12]}},
+    {"type": "label", "id": "lbl_hint", "props": {"bg": "#00d4d0c8", "color": "#ff5a5a5a", "font": {"size": 20, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [40, 450, 330, 26], "text": "< back"}},
+    {"type": "label", "id": "lbl_empty", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [24, 220, 362, 36], "text": "no daily data"}},
+    {"type": "button", "id": "btn_back", "attrs": {"bindtap": "onBackTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [20, 20, 110, 56], "text": "", "p10": 100}},
+    {"type": "button", "id": "btn_back2", "attrs": {"bindtap": "onBackTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [60, 436, 290, 50], "text": "", "p10": 100}}
+  ]
+}

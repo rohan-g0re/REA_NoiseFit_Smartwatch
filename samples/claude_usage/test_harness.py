@@ -76,13 +76,21 @@ var MODS = {
     onNotification: function (h) { NOTIFS.push(h); OUT('ONNOTIF', 1); },
     offNotification: function (h) { var i = NOTIFS.indexOf(h); OUT('OFFNOTIF', i >= 0); if (i >= 0) { NOTIFS.splice(i, 1); } }
   },
-  touch: { PageTouchInit: function () {}, PageTouchUninit: function () {}, PageTouchEvent: function () {} },
-  transitions: { applist2App: function () {}, appOrPageEnterAnim: function () {} }
+  touch: { PageTouchInit: function () {}, PageTouchUninit: function () {},
+           PageTouchEvent: function (pg, e, a, b, cb) { if (e && e.swipe === 'right' && typeof cb === 'function') { cb(); } } },
+  transitions: { applist2App: function () {}, appOrPageEnterAnim: function (x) { OUT('ANIM', x === undefined ? null : x); } }
 };
 function require(n) { if (!MODS.hasOwnProperty(n)) { throw new Error('no module ' + n); } return MODS[n]; }
 function App(o) { A = o; OUT('APP', o.page); }
-function Page(o) { P = o; o.setData = function (d) { OUT('SETDATA', d); }; }
-var pm = { getPageObject: function () { return P; }, getPageName: function () { return 'pages/main/main'; } };
+var PAGES = {}, CUR_PAGE = 'pages/main/main', PAGE_TAG = 'SETDATA';
+function Page(o) {
+  var tag = PAGE_TAG;
+  PAGES[CUR_PAGE] = o;
+  if (CUR_PAGE === 'pages/main/main') { P = o; }
+  o.setData = function (d) { OUT(tag, d); };
+}
+var pm = { getPageObject: function () { return P; }, getPageName: function () { return 'pages/main/main'; },
+           navigateTo: function (o) { OUT('NAV', o); }, navigateBack: function () { OUT('BACK', 1); } };
 var app = { exit: function () { OUT('EXIT', 1); }, getInstance: function () { return A; } };
 if (SVC_MODE !== 'none') {
   app.serviceStart = function (o) {
@@ -141,12 +149,21 @@ class Harness(object):
         if os.path.exists(mod):
             snaps += [self.snap(mod), self.js("glue_mod", "MODS['modules/usageStore'] = module.exports;\n"
                                                           "module = { exports: {} };\n")]
+        fmt = os.path.join(app_dir, "modules", "usageFmt.js")
+        if os.path.exists(fmt):
+            snaps += [self.snap(fmt), self.js("glue_fmt", "MODS['modules/usageFmt'] = module.exports;\n"
+                                                          "module = { exports: {} };\n")]
         if service:
             snaps += [self.snap(os.path.join(app_dir, "service", "usageService.js")),
                       self.js("glue_svc", "SVC = module.exports;\nmodule = { exports: {} };\n")]
         if app:
             snaps += [self.snap(os.path.join(app_dir, "app.js")),
                       self.snap(os.path.join(app_dir, "pages", "main", "main.js"))]
+            for name, tag in (("days", "SETDATA_DAYS"), ("dayDetail", "SETDATA_DETAIL")):
+                src = os.path.join(app_dir, "pages", name, name + ".js")
+                if os.path.exists(src):
+                    snaps += [self.js("glue_pg_" + name, "CUR_PAGE = 'pages/%s/%s'; PAGE_TAG = '%s';\n"
+                                      % (name, name, tag)), self.snap(src)]
         snaps.append(drv)
         cmd = [self.run_bin]
         for s in snaps:
@@ -171,11 +188,12 @@ class Harness(object):
             self.fails += 1
 
 
-def last_setdata(ev):
-    """Merge of every setData call, later calls win per widget."""
+def last_setdata(ev, which="SETDATA"):
+    """Merge of every setData call of one page (tag SETDATA = main, SETDATA_DAYS, SETDATA_DETAIL), later calls win
+    per widget."""
     m = {}
     for tag, v in ev:
-        if tag == "SETDATA":
+        if tag == which:
             for k, props in v.items():
                 m.setdefault(k, {}).update(props)
     return m
@@ -265,7 +283,7 @@ def main(argv):
     h.check("msg: wait labels hidden, live dot visible", sd["lbl_wait"].get("hide") and sd["dot_live"].get("visible"))
     bars = [sd["bar_%d" % i]["rect"]["height"] for i in range(7)]
     h.check("msg: bar heights (70 * day / max, min 2)", bars == [2, 2, 63, 70, 2, 5, 19], q(bars))
-    h.check("msg: bar_3 rect", sd["bar_3"]["rect"] == {"x": 187, "y": 340, "width": 36, "height": 70})
+    h.check("msg: bar_3 rect", sd["bar_3"]["rect"] == {"x": 187, "y": 332, "width": 36, "height": 70})
     h.check("msg: onHide clears ticker, onExit unsubscribes same object",
             final(ev, "CLEARINTERVAL") is not None and final(ev, "UNSUBSCRIBE") is True)
     h.check("msg: taskId -1 -> no reply (sendMsg not called)", not [1 for t, _ in ev if t == "SENDMSG"])
@@ -591,6 +609,231 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle + "MODS['system.notification'].onNotification = function () { throw new Error('x'); };"
                    "\nrunTimeouts();\nP.onHide(); P.onExit();\n", svc_mode="silent", label="npagethrow")
     h.check("notif page fallback: onNotification throwing -> no exception", rc == 0)
+
+    # 12. notification text v1 additions: "/ 42%" on the 7d line (week.pct) and the optional "Days" line (week.days)
+    GIST5 = GIST.replace("7d 1.3B tok / 6 sess", "7d 1.3B tok / 6 sess / 42%") + "\nDays 0 0 500M 558M 14M 38M 199M"
+    WANT5 = json.loads(q(WANT_A))
+    WANT5["week"].update({"pct": 42, "days": [0, 0, 500000000, 558000000, 14000000, 38000000, 199000000]})
+    nsamples = [
+        ("5 lines: pct 42 + Days line", dict(EV_A, text_content=GIST5), WANT5),
+        ("pct without Days line -> no week.days", dict(EV_A, text_content=GIST.replace("6 sess", "6 sess / 7%")),
+         dict(WANT_A, week={"tok": 1300000000, "sess": 6, "pct": 7})),
+        ("pct 137% clamps to 100, 41.6% rounds to 42",
+         dict(EV_A, text_content="Today 1k tok\n7d 2k tok / 137%"),
+         {"v": 1, "ts": NOW - 30, "day": DAY, "act": 0, "today": {"tok": 1000}, "week": {"tok": 2000, "pct": 100},
+          "s": "Today 1k tok", "src": "notif"}),
+        ("41.6% -> 42, Days with commas and 1.5k",
+         dict(EV_A, text_content="Today 1k tok\n7d 2k tok / 3 sess / 41.6%\nDays: 0, 1.5k, 2, 3M, 4B, 5, 6"),
+         {"v": 1, "ts": NOW - 30, "day": DAY, "act": 0, "today": {"tok": 1000},
+          "week": {"tok": 2000, "sess": 3, "pct": 42, "days": [0, 1500, 2, 3000000, 4000000000, 5, 6]},
+          "s": "Today 1k tok", "src": "notif"}),
+        ("Days line with 6 numbers -> ignored",
+         dict(EV_A, text_content=GIST + "\nDays 1 2 3 4 5 6"), WANT_A),
+        ("one-line joined text with pct + Days",
+         dict(EV_A, title="Claude", text_content=GIST5.replace("\n", " ")),
+         dict(WANT5, s=GIST5.replace("\n", " "))),
+    ]
+    drv = "var S = MODS['modules/usageStore'];\nOUT('C', [S.clampPct(42), S.clampPct(41.6), S.clampPct(150), " \
+          "S.clampPct(-3), S.clampPct(null), S.clampPct('57'), S.clampPct('x'), S.clampPct(NaN)]);\n"
+    for i, (_, ev_in, _) in enumerate(nsamples):
+        drv += "OUT('P%d', S.parseNotification(%s, %d));\n" % (i, q(ev_in), NOW)
+    rc, ev = h.run(cu, drv, app=False, label="nparse2")
+    h.check("store clampPct 42/41.6/150/-3/null/'57'/'x'/NaN",
+            final(ev, "C") == [42, 42, 100, 0, None, 57, None, None], q(final(ev, "C")))
+    for i, (name, _, want) in enumerate(nsamples):
+        got = final(ev, "P%d" % i)
+        h.check("notif parse v1+: %s" % name, got == want, "" if got == want else q(got))
+    rc, ev = h.run(cu, lifecycle + "runTimeouts();\nnotify(%s);\n"
+                   "PAGES['pages/days/days'].onLoad({});\n" % q(dict(EV_A, text_content=GIST5)),
+                   svc_mode="silent", label="nrender")
+    sd = last_setdata(ev)
+    sdd = last_setdata(ev, "SETDATA_DAYS")
+    h.check("notif with pct + Days -> main 'WEEK 42%', days page rows from the notification",
+            sd.get("lbl_week", {}).get("value") == "WEEK 42%" and sdd.get("lbl_tok_3", {}).get("value") == "558M"
+            and sdd.get("lbl_day_6", {}).get("value") == "Sun 01 *", q([sd.get("lbl_week"), sdd.get("lbl_tok_3")]))
+
+    # 13. modules/usageFmt.js helpers (day formatting, pct, rows)
+    rc, ev = h.run(cu, "var F = MODS['modules/usageFmt'];\n"
+                   "OUT('PCT', [F.clampPct(42), F.clampPct(99.5), F.clampPct(101), F.clampPct(-1), F.clampPct(null), "
+                   "F.clampPct(undefined), F.clampPct('12'), F.clampPct({}), F.pctText(42), F.pctText(null)]);\n"
+                   "OUT('DAYS', [F.addDays(20261101, -6), F.addDays(20260301, -1), F.addDays(20240301, -1), "
+                   "F.addDays(20261231, 1), F.addDays(20261332, 0), F.addDays(null, 1)]);\n"
+                   "OUT('WD', [F.weekdayName(20261101), F.weekdayName(20261026), F.weekdayName(0), F.dd2(20261105), "
+                   "F.isoDate(20261029), F.isoDate(1), F.validDay(20261101), F.validDay(20261301), F.validDay('x')]);\n"
+                   "OUT('HU', [F.human(0), F.human(999), F.human(14475017), F.human(1265148338), F.human(null)]);\n"
+                   "OUT('R0', [F.weekRows(null), F.weekRows({week: {days: [1, 2, 3]}}), "
+                   "F.weekRows({week: {days: [1, 2, 3, 4, 5, 6, -7]}}), F.weekRows({week: {days: [1, 2, 3, 4, 5, 6, 'x']}})]);\n"
+                   "OUT('R1', F.weekRows(%s));\nOUT('R2', F.weekRows({week: {days: [0, 0, 0, 0, 0, 0, 0]}}));\n"
+                   "OUT('R3', F.weekRows({day: 20261101, week: {day0: 20261025, days: [1, 1, 1, 1, 1, 1, 1]}}));\n"
+                   % q(PAYLOAD), app=False, label="fmt")
+    h.check("fmt: clampPct 42/99.5/101/-1/null/undef/'12'/{} + pctText",
+            final(ev, "PCT") == [42, 100, 100, 0, None, None, 12, None, "42%", "--"], q(final(ev, "PCT")))
+    h.check("fmt: addDays (month/leap/year rollover, invalid -> null)",
+            final(ev, "DAYS") == [20261026, 20260228, 20240229, 20270101, None, None], q(final(ev, "DAYS")))
+    h.check("fmt: weekdayName/dd2/isoDate/validDay",
+            final(ev, "WD") == ["Sun", "Mon", "", "05", "2026-10-29", "", True, False, False], q(final(ev, "WD")))
+    h.check("fmt: human 0/999/14.5M/1.3B/--", final(ev, "HU") == ["0", "999", "14.5M", "1.3B", "--"])
+    h.check("fmt: weekRows null for missing/short/negative/non-numeric days", final(ev, "R0") == [None] * 4)
+    r1 = final(ev, "R1") or []
+    h.check("fmt: weekRows labels from day - 6 (Mon 26 .. Sun 01)",
+            [r["label"] for r in r1] == ["Mon 26", "Tue 27", "Wed 28", "Thu 29", "Fri 30", "Sat 31", "Sun 01"]
+            and [r["day"] for r in r1][::6] == [20261026, 20261101], q([r.get("label") for r in r1]))
+    h.check("fmt: weekRows texts/shares/last",
+            [r["text"] for r in r1] == ["0", "0", "500M", "558M", "14.5M", "37.7M", "154M"]
+            and [r["share"] for r in r1] == [0, 0, 40, 44, 1, 3, 12] and [r["last"] for r in r1] == [False] * 6 + [True]
+            and r1[3]["frac"] == 1, q([r.get("share") for r in r1]))
+    r2 = final(ev, "R2") or []
+    h.check("fmt: all-zero week, no day -> labels 'Day -6'..'Today', share null, frac 0",
+            [r["label"] for r in r2] == ["Day -6", "Day -5", "Day -4", "Day -3", "Day -2", "Day -1", "Today"]
+            and all(r["share"] is None and r["frac"] == 0 for r in r2), q([r.get("label") for r in r2]))
+    r3 = final(ev, "R3") or []
+    h.check("fmt: explicit week.day0 wins over day - 6",
+            [r["label"] for r in r3][::6] == ["Sun 25", "Sat 31"], q([r.get("label") for r in r3]))
+
+    # 14. main page weekly-limit row (week.pct / sess.pct) + tap -> pages/days/days
+    P2 = json.loads(q(PAYLOAD))
+    P2["week"].update({"pct": 42, "resets": NOW + 3 * 86400, "day0": 20261026})
+    P2["sess"] = {"pct": 12}
+    sd = screen(P2, label="pct")
+    h.check("main pct: 'WEEK 42%', fill 139/330 px, '5h 12%', tap area shown",
+            sd["lbl_week"].get("value") == "WEEK 42%" and sd["fill_week"].get("rect") == {"x": 40, "y": 302, "width": 139,
+                                                                                         "height": 14}
+            and sd["lbl_sess"].get("value") == "5h 12%" and sd["btn_week"].get("visible") is True
+            and sd["trk_week"].get("visible") is True, q([sd.get("lbl_week"), sd.get("fill_week"), sd.get("lbl_sess")]))
+    sd = screen(PAYLOAD, label="nopct")
+    h.check("main no pct: 'WEEK --', fill hidden, session line hidden",
+            sd["lbl_week"].get("value") == "WEEK --" and sd["fill_week"].get("hide") is True
+            and sd["lbl_sess"].get("hide") is True)
+    p = json.loads(q(P2)); p["week"]["pct"] = 150; p["sess"]["pct"] = None
+    sd = screen(p, label="pct150")
+    h.check("main pct 150 -> 'WEEK 100%' amber, full 330 px; sess.pct null hidden",
+            sd["lbl_week"].get("value") == "WEEK 100%" and sd["lbl_week"].get("foreground") == 0xffe0a040
+            and sd["fill_week"]["rect"]["width"] == 330 and sd["lbl_sess"].get("hide") is True)
+    p = json.loads(q(P2)); p["week"]["pct"] = -4
+    sd = screen(p, label="pctneg")
+    h.check("main pct -4 -> 'WEEK 0%', fill hidden", sd["lbl_week"].get("value") == "WEEK 0%"
+            and sd["fill_week"].get("hide") is True)
+    p = json.loads(q(P2)); p["week"]["pct"] = None
+    h.check("main pct null -> 'WEEK --'", screen(p, label="pctnull")["lbl_week"].get("value") == "WEEK --")
+    rc, ev = h.run(cu, lifecycle, label="emptypct")
+    sd = last_setdata(ev)
+    h.check("main empty: week row and tap area hidden",
+            all(sd.get(i, {}).get("hide") for i in ("lbl_week", "fill_week", "trk_week", "btn_week", "lbl_sess")))
+    rc, ev = h.run(cu, lifecycle + "P.onWeekTap({type: 'tap', target: {id: 'btn_week'}});\n"
+                   "P.onWeekTap({type: 'longpress', target: {id: 'btn_week'}});\n"
+                   "P.onWeekTap({type: 'tap', target: {id: 'btn_week'}});\n", store=stored(P2), label="weektap")
+    navs = [v for t, v in ev if t == "NAV"]
+    h.check("main tap week -> pm.navigateTo({url:'pages/days/days'}) once (non-tap and double tap ignored)",
+            navs == [{"url": "pages/days/days"}], q(navs))
+    tags = [t for t, _ in ev]
+    h.check("main tap week: transitions.appOrPageEnterAnim(true) right before navigateTo",
+            "NAV" in tags and ev[tags.index("NAV") - 1] == ("ANIM", True))
+
+    # 15. pages/days
+    DAYS_PG = "PAGES['pages/days/days']"
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({}); %s.onShow();\n" % (DAYS_PG, DAYS_PG), store=stored(P2), label="days")
+    sd = last_setdata(ev, "SETDATA_DAYS")
+    labels = [sd.get("lbl_day_%d" % i, {}).get("value") for i in range(7)]
+    toks = [sd.get("lbl_tok_%d" % i, {}).get("value") for i in range(7)]
+    widths = [sd.get("bar_%d" % i, {}).get("rect", {}).get("width") for i in range(7)]
+    h.check("days: rows 'Mon 26'..'Sun 01 *' (oldest -> today)",
+            labels == ["Mon 26", "Tue 27", "Wed 28", "Thu 29", "Fri 30", "Sat 31", "Sun 01 *"], q(labels))
+    h.check("days: tokens 0/0/500M/558M/14.5M/37.7M/154M",
+            toks == ["0", "0", "500M", "558M", "14.5M", "37.7M", "154M"], q(toks))
+    h.check("days: bar widths = 96 * day / max (min 2)", widths == [2, 2, 86, 96, 2, 6, 27], q(widths))
+    h.check("days: bar_3 rect, today's label accent, footer, empty hidden",
+            sd["bar_3"]["rect"] == {"x": 156, "y": 84 + 52 * 3 + 19, "width": 96, "height": 10}
+            and sd["lbl_day_6"].get("foreground") == 0xffd97757 and sd["lbl_week"].get("value") == "7d 1.3B - WEEK 42%"
+            and sd["lbl_empty"].get("hide") is True and sd["row_0"].get("visible") is True, q(sd.get("lbl_week")))
+    h.check("days: watches claude.usage.last (main + days onChange)",
+            len([1 for t, v in ev if t == "ONCHANGE" and v == KEY]) == 2)
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\n%s.onRowTap({type: 'tap', target: {id: 'row_3'}});\n"
+                   "%s.onRowTap({type: 'tap', target: {id: 'lbl_tok_3'}});\nOUT('SEL', A.selDay);\n"
+                   "%s.onRowTap({type: 'tap', target: {id: 'row_5'}});\n"
+                   "NOW_MS += 1000;\n%s.onRowTap({type: 'tap', target: {id: 'row_5'}});\n"
+                   "%s.onBackTap({type: 'tap', target: {id: 'btn_back'}});\n%s.onPageTouch({swipe: 'right'});\n"
+                   "OUT('B1', 1);\n%s.onShow();\n%s.onPageTouch({swipe: 'right'});\n"
+                   "%s.onExit();\n" % ((DAYS_PG,) * 10), store=stored(P2), label="daystap")
+    navs = [v for t, v in ev if t == "NAV"]
+    h.check("days: tap row_3 -> navigateTo({url:'pages/dayDetail/dayDetail', value:{index:3}}), selDay 3; "
+            "2nd tap within 800 ms ignored, after 1 s accepted",
+            navs == [{"url": "pages/dayDetail/dayDetail", "value": {"index": 3}},
+                     {"url": "pages/dayDetail/dayDetail", "value": {"index": 5}}] and final(ev, "SEL") == 3, q(navs))
+    tags = [t for t, _ in ev]
+    h.check("days: back button + swipe right -> one pm.navigateBack() (leaving guard); after onShow swipe works; "
+            "onExit offChange",
+            tags[:tags.index("B1")].count("BACK") == 1 and tags.count("BACK") == 2 and final(ev, "OFFCHANGE") is True)
+    p = json.loads(q(P2)); del p["week"]["days"]
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\n" % DAYS_PG, store=stored(p), label="daysnone")
+    sd = last_setdata(ev, "SETDATA_DAYS")
+    h.check("days: no week.days -> 'no daily data', rows + tap targets hidden, footer kept",
+            sd["lbl_empty"].get("value") == "no daily data" and sd["lbl_empty"].get("visible") is True
+            and all(sd["row_%d" % i].get("hide") and sd["lbl_tok_%d" % i].get("hide") for i in range(7))
+            and sd["lbl_week"].get("value") == "7d 1.3B - WEEK 42%")
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\n" % DAYS_PG, label="daysempty")
+    sd = last_setdata(ev, "SETDATA_DAYS")
+    h.check("days: empty storage -> 'no data yet', footer hidden",
+            sd["lbl_empty"].get("value") == "no data yet" and sd["lbl_week"].get("hide") is True and rc == 0)
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\nOUT('MARK', 1);\nsystemStorage.setItem(%s, %s);\n"
+                   % (DAYS_PG, q(KEY), q(q({"rx": NOW, "p": dict(P2, ts=NOW - 5, week=dict(P2["week"],
+                                                                                        days=[1, 2, 3, 4, 5, 6, 7000]))}))),
+                   store=stored(P2), label="dayschg")
+    tags = [t for t, _ in ev]
+    after = [v for t, v in ev[tags.index("MARK"):] if t == "SETDATA_DAYS"]
+    h.check("days: storage change while open -> redraw (today 7k)",
+            bool(after) and after[-1].get("lbl_tok_6", {}).get("value") == "7k")
+
+    # 16. pages/dayDetail
+    DET = "PAGES['pages/dayDetail/dayDetail']"
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 3}); %s.onShow();\n" % (DET, DET), store=stored(P2), label="det3")
+    sd = last_setdata(ev, "SETDATA_DETAIL")
+    want = {"lbl_title": "THURSDAY", "lbl_big": "558M", "lbl_date": "2026-10-29", "lbl_share": "44% of the week",
+            "lbl_caption": "tokens"}
+    got = dict((k, sd.get(k, {}).get("value")) for k in want)
+    h.check("detail index 3: THURSDAY / 558M / 2026-10-29 / 44% of the week", got == want, q(got))
+    h.check("detail index 3: no Today badge, share bar 128/290 px",
+            sd["lbl_badge"].get("hide") is True and sd["badge_bg"].get("hide") is True
+            and sd["fill_share"].get("rect") == {"x": 60, "y": 384, "width": 128, "height": 12})
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 6});\n%s.onBackTap({type: 'tap'});\n%s.onPageTouch({swipe: "
+                   "'right'});\n" % (DET, DET, DET), store=stored(P2), label="det6")
+    sd = last_setdata(ev, "SETDATA_DETAIL")
+    h.check("detail index 6: SUNDAY, 'Today' badge, 154M, 12% of the week",
+            sd["lbl_title"].get("value") == "SUNDAY" and sd["lbl_badge"].get("value") == "Today"
+            and sd["badge_bg"].get("visible") is True and sd["lbl_big"].get("value") == "154M"
+            and sd["lbl_share"].get("value") == "12% of the week")
+    h.check("detail: back button + swipe right -> one navigateBack (leaving guard)",
+            len([1 for t, _ in ev if t == "BACK"]) == 1)
+    rc, ev = h.run(cu, lifecycle + "pm.navigateBack = function () { OUT('BACKFAIL', 1); throw new Error('x'); };\n"
+                   "%s.onLoad({index: 6});\n%s.onBackTap({type: 'tap'});\n%s.onPageTouch({swipe: 'right'});\n"
+                   % (DET, DET, DET), store=stored(P2), label="detbackfail")
+    h.check("detail: navigateBack throwing -> no exception, guard released (2 attempts)",
+            rc == 0 and len([1 for t, _ in ev if t == "BACKFAIL"]) == 2)
+    rc, ev = h.run(cu, "var D = %s;\nA = {selDay: 5};\nOUT('IDX', [D.pickIndex({index: 0}), D.pickIndex({value: {index: 2}}), "
+                   "D.pickIndex('4'), D.pickIndex(1), D.pickIndex({}, {selDay: 5}), D.pickIndex({index: 9}), "
+                   "D.pickIndex(null), D.pickIndex('btn_x', null)]);\n" % DET, label="detidx")
+    h.check("detail pickIndex: o.index / o.value.index / number / string / app selDay / default 6",
+            final(ev, "IDX") == [0, 2, 4, 1, 5, 6, 6, 6], q(final(ev, "IDX")))
+    rc, ev = h.run(cu, lifecycle + "A.selDay = 2;\n%s.onLoad(undefined);\n" % DET, store=stored(P2), label="detsel")
+    h.check("detail onLoad(undefined) falls back to app.getInstance().selDay",
+            last_setdata(ev, "SETDATA_DETAIL")["lbl_big"].get("value") == "500M")
+    p = json.loads(q(P2)); p["day"] = 20261031; del p["week"]["day0"]
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 6});\n" % DET, store=stored(p), label="detold")
+    sd = last_setdata(ev, "SETDATA_DETAIL")
+    h.check("detail: last row is yesterday (payload day != watch day) -> no Today badge, date 2026-10-31",
+            sd["lbl_badge"].get("hide") is True and sd["lbl_date"].get("value") == "2026-10-31"
+            and sd["lbl_title"].get("value") == "SATURDAY")
+    p = json.loads(q(P2)); del p["week"]["days"]
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 2});\n" % DET, store=stored(p), label="detnone")
+    sd = last_setdata(ev, "SETDATA_DETAIL")
+    h.check("detail: no week.days -> 'no daily data', number hidden",
+            sd["lbl_empty"].get("value") == "no daily data" and sd["lbl_big"].get("hide") is True and rc == 0)
+    p = json.loads(q(P2)); p["week"]["days"] = [0] * 7; del p["day"]; del p["week"]["day0"]
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 1});\n" % DET, store=stored(p), label="detzero")
+    sd = last_setdata(ev, "SETDATA_DETAIL")
+    h.check("detail: zero week, no dates -> 'DAY -5', '0', '-- of the week', date + bar hidden",
+            sd["lbl_title"].get("value") == "DAY -5" and sd["lbl_big"].get("value") == "0"
+            and sd["lbl_share"].get("value") == "-- of the week" and sd["lbl_date"].get("hide") is True
+            and sd["fill_share"].get("hide") is True, q([sd.get("lbl_title"), sd.get("lbl_share")]))
 
     # 11. hello_js
     rc, ev = h.run(os.path.join(SAMPLES, "hello_js"), "A.onLaunch({}); P.onLoad({}); P.onShow(); P.onExit();\n",

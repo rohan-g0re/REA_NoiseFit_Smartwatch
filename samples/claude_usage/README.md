@@ -2,9 +2,11 @@
 
 The real app for the Noise ColorFit Pro 6 Max (RT-Thread PersimWear, JerryScript snapshot v17). It receives the
 usage payload that the PC pushes (`scripts/push_usage_watch.py`, intent **30001 = USAGE_UPDATE**), keeps the last
-one in `systemStorage`, and draws the single dark 410x502 screen of `docs/claude-app-design.md` §5: header, big
-today-tokens number, three tiles (sessions / 7 days / month or cost), 7 week bars with weekday initials, and a
-"updated Xm ago · model" footer. Before anything was ever received it shows "Waiting for PC".
+one in `systemStorage`, and draws the dark 410x502 dashboard of `docs/claude-app-design.md` §5: header, big
+today-tokens number, three tiles (sessions / 7 days / month or cost), a weekly-limit row ("WEEK 42%" + bar, optional
+"5h 12%" session line), 7 week bars with weekday initials, and a "updated Xm ago · model" footer. Tapping the week
+area opens a 7-day list (`pages/days`), and tapping a day opens its detail (`pages/dayDetail`); see Pages and
+navigation below. Before anything was ever received it shows "Waiting for PC".
 
 ES5.1 only (var/function; no let/const/arrow/class/template strings). Every native call and every `JSON.parse` is
 inside try/catch; missing payload fields render as `--`.
@@ -19,19 +21,67 @@ inside try/catch; missing payload fields render as `--`.
 | `modules/usageStore.js` | shared by app.js and the service (`require('modules/usageStore')`): `validPayload`, `loadStored`, `handleMessage(text, {holder, after})` (parse, keep only intent 30001, validate, drop older `ts`, write `systemStorage['claude.usage.last'] = JSON.stringify({rx, p})`, reply when `taskId != -1`), `sendReply`, constants `KEY`, `APP_ID`, `SERVICE_URI`, `HEARTBEAT_KEY` |
 | `service/usageService.js` | background receiver: `module.exports = {onCreate, onStartCommand(arg), onDestory, onDestroy}`; (re)subscribes `reciver:'com.claude.usage'` on create/start, persists through `usageStore`, replies with `shown:null, page:'service'`, writes the heartbeat `claude.usage.svc` |
 | `pages/main/main.js` | `Page({...})`. `view(record, nowMs)` (main.js:87-160) turns the stored record into one `setData` bag keyed by widget id; `refresh()` reads storage and applies it (also on `systemStorage.onChange({key:'claude.usage.last'})`, registered in `onLoad`, removed in `onExit`), then `publishShown()` records the `lbl_big` string in `this.lastShown` (and on `app.getInstance()`) for the reply (main.js:191-223). Ticker: `setInterval(refresh, 60000)` in `onShow`, cleared in `onHide`/`onExit` (main.js:171-189). Swipe-right exits like the system apps (`touch.PageTouch*`) |
-| `pages/main/main.layout.json` | layout source of `pages/main/main.pld` (built by `scripts/pld_tool.py`): page `main` + 37 sibling widgets at absolute coordinates from design §5.3/§5.4 |
+| `pages/main/main.layout.json` | layout source of `pages/main/main.pld` (built by `scripts/pld_tool.py`): page `main` + 36 sibling widgets (30 before the weekly-limit row) at absolute coordinates (design §5.3/§5.4, rows shifted up to fit the weekly-limit row) |
+| `modules/usageFmt.js` | pure helpers for the day pages (`require('modules/usageFmt')`): `human`, `clampPct`, `pctText`, `validDay`, `addDays`, `weekdayName`, `dd2`, `isoDate`, `weekRows(p)` (7 rows oldest -> today or null), `readStored`, `localDay` |
+| `pages/days/days.js` + `.layout.json` | the last 7 days: one tappable row each (weekday + date, tokens, proportional bar), footer `7d 1.3B - WEEK 42%`, "no daily data" when `week.days` is absent |
+| `pages/dayDetail/dayDetail.js` + `.layout.json` | one day: weekday title, Today badge (last row), big token number, date, "% of the week" + bar |
 | `values/strings.json` | `{"app_name": "Claude Usage"}` → `values/strings.bin` |
 | `values/fonts.xml` | verbatim copy of the Calculator/Timer `values/fonts.xml` (byte-identical in both, prc hash 0xbdd37ee0) |
-| `test_harness.py` | stdlib jerry harness (below); not packaged. 81 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards |
+| `test_harness.py` | stdlib jerry harness (below); not packaged. 126 checks: PC push path, reply, store module, service, app + service, fallbacks, notification parser/handler/listener guards, weekly-limit row, days/dayDetail pages and navigation |
 
 Payload field names used, all from `scripts/usage_payload.py:169-188`: `v, ts, day, act, today.{tok,sess,cost_cents},
-week.{tok,days}, month.tok, model`. (`today.in/out/cache`, `week.sess` and `s` are accepted but not drawn.) Wire text
+week.{tok,days}, month.tok, model`, plus the v1 additions `week.pct` (int 0-100 or null), `sess.pct` (5-hour session
+%, int or null), `week.day0` (YYYYMMDD of `days[0]`; absent -> `day - 6`); `week.resets` is accepted but not drawn.
+Percentages are rounded and clamped to 0..100 on the watch; null/absent -> `--`. (`today.in/out/cache`, `week.sess` and `s` are accepted but not drawn.) Wire text
 = `json.dumps({"intent":30001,"data":payload,"taskId":-1})` (`scripts/push_usage_watch.py:73-75`).
 
 ### Widget ids (what `setData` addresses)
 `lbl_header`, `dot_live` (12x12 accent panel), `lbl_big` (80 px), `lbl_caption`, `tile_1..3` (#161616 panels),
 `lbl_t{1,2,3}_label` / `lbl_t{1,2,3}_value`, `bar_0..bar_6` (36 px panels; `bar_6` = today, accent; height is set at
-runtime with `rect:{x,y,width,height}`), `lbl_d0..lbl_d6` (weekday initials), `lbl_footer`, `lbl_wait`, `lbl_wait2`.
+runtime with `rect:{x,y,width,height}`), `lbl_d0..lbl_d6` (weekday initials), `lbl_footer`, `lbl_wait`, `lbl_wait2`,
+`lbl_week` ("WEEK 42%" / "WEEK --", amber at >= 90 %), `lbl_sess` ("5h 12%", hidden when `sess.pct` is absent),
+`trk_week` (330x14 track at 40,302), `fill_week` (accent, width = round(330 * pct / 100), hidden below 2 px), `lbl_go`
+(">" hint), `btn_week` (transparent button 24,258 362x174 over the week row and bars, `bindtap: onWeekTap`).
+
+`pages/days` ids: `lbl_title`, `lbl_back` ("<"), `rowbg_0..6` (#161616 row panels at y = 84 + 52 i, h 48),
+`lbl_day_0..6` ("Mon 26", today's = "Sun 01 *" in accent), `bar_0..6` (x 156, h 10, width = round(96 * day / max),
+min 2; `bar_6` accent in the layout because no runtime bg-colour prop is known), `lbl_tok_0..6`, `lbl_week` (footer),
+`lbl_empty`, tap targets `btn_back` (`onBackTap`) and `row_0..6` (`onRowTap`), drawn last.
+`pages/dayDetail` ids: `lbl_title` ("THURSDAY"), `lbl_back`, `badge_bg` + `lbl_badge` ("Today"), `lbl_big`,
+`lbl_caption`, `lbl_date` ("2026-10-29"), `lbl_share` ("44% of the week"), `trk_share` / `fill_share` (290 px = 100 %),
+`lbl_hint` ("< back"), `lbl_empty`, tap targets `btn_back`, `btn_back2` (`onBackTap`).
+
+## Pages and navigation
+
+Calls copied from the shipped apps (Calculator/Timer unpacked with `prc_tool.py unpack`, read with `snap_disasm.py --lits`):
+
+* **Forward** [C]: `transitions.appOrPageEnterAnim(true); pm.navigateTo({url: 'pages/<P>/<P>', value: <any>})`, Timer
+  `pages/mainWindow` `onTimeBtnClick` func@0x370 ops 0-19 (`value: e.target.id`), Calculator `pages/mainWindow`
+  func@0xe38 ops 92-110 (`{url:'pages/tip/tip', value:{res: r1}}`), Timer `custom.js` func@0x538 op 201. Main uses
+  `pm.navigateTo({url:'pages/days/days'})`; days uses `{url:'pages/dayDetail/dayDetail', value:{index: i}}`.
+* **Parameter** [C]: the target's `onLoad(o)` receives `value` itself: Calculator `tip.js` onLoad func@0xf8 op 5
+  `this.expense = o.res`; Timer `timing.js` onLoad func@0x4b0 tests `typeof` string/object/number of its argument;
+  launcher msgDetail onLoad func@0x178 reads `r0.detail`. dayDetail reads `o.index`, then `o.value.index`, a bare
+  number/numeric string, then `app.getInstance().selDay` (written by the days page before navigating), else 6.
+* **Tap targets** [C]: buttons (type 0x04) with `attrs: {bindtap: '<method>'}`, handler `function (e)` with
+  `e.target.id` and `e.type === 'tap'` (Timer func@0x370 op 12, Calculator func@0xe38 op 0). Ours are transparent
+  (`bg #00d4d0c8`, no text) and carry `"p10": 100` like all 40 shipped buttons (meaning unknown). Timer's
+  `oneMinute` is such a transparent button with labels drawn over it and still receives taps; ours are drawn after
+  the labels, so they are on top either way. Hidden buttons (`{hide:true}`) are used while waiting / without data.
+* **Back** [C]: `transitions.appOrPageEnterAnim(); pm.navigateBack()` (no arg = exit animation, SDK `transitions.js`
+  func@0x400), Calculator `tip.js` func@0x340/0x368 and Timer `custom.js` `onClickCancelBtn` func@0x778 (a bindtap
+  back button). Swipe right: root `bindtouch: onPageTouch` + `touch.PageTouchEvent(page, e, onLongPress, onSwipeLeft,
+  onSwipeRight, onSwipeDown, onSwipeUp)` (SDK `touch.js` func@0x120 decoded: `e.type === 'dragExit'` calls
+  onSwipeRight directly; otherwise dx > 50 with |dy| < dx). Each sub-page has a `leaving` flag so a dragExit plus a
+  touchend, or a double tap on "<", pops only once (released if `navigateBack` throws, reset in onLoad/onShow);
+  forward taps within 800 ms of the last navigation are ignored. The physical key is not handled (the shipped apps
+  never register one; only the launcher subscribes `system.keypad`).
+* Sub-pages render from the same storage record and also redraw on `systemStorage.onChange('claude.usage.last')`.
+
+[?] on hardware: that a transparent button with no image is hit-testable (Timer's has a background image); that
+`navigateTo` from a third-party app resolves `pages/days/days` inside our prc; that `onShow` fires on the main page
+after `navigateBack` (it also refreshes on `onResume` and the storage watch); that `appOrPageEnterAnim` is harmless
+for us; that `rect.width` updates on a panel resize the bar (seen only for panels/lists in the launcher).
 
 ## Reply (design §4.4)
 
@@ -115,10 +165,15 @@ dashboard with no laptop and no sideloaded phone app.
   7d 1.3B tok / 6 sess           -> week.tok 1300000000, week.sess 6       (required; "7 days"/"week" also accepted)
   Out 847k today                 -> today.out 847000                       (optional)
   Active: yes                    -> act 1 (yes/true/on/1; anything else or missing -> 0)
+  Days 0 0 500M 558M 14M 38M 199M -> week.days (7 numbers oldest -> today, k/M/B; optional, else absent)
   ```
+  The 7d line may end in `/ 42%` -> `week.pct` (optional; rounded, clamped 0..100). `week.day0` is not set (the pages
+  use `day - 6`).
   Regexes (modules/usageStore.js): `\btoday[\s:=-]*N\s*([kmb])?\s*tok[a-z]*(?:[\s,/|;-]*(\d+)\s*sess)?`, the
   same with `(?:\b7\s*d(?:ays?)?|\bweek)`, `\bout(?:put)?[\s:=-]*N\s*([kmb])?`,
-  `\bactive[\s:=-]*(yes|no|true|false|on|off|1|0)\b`, all case-insensitive, `N = [0-9]+(?:\.[0-9]+)?`;
+  `\bactive[\s:=-]*(yes|no|true|false|on|off|1|0)\b`, `\bdays[\s:=-]*` + 7 x `N\s*([kmb])?` separated by
+  `[\s,]+`, the week regex ends in `(?:...sess[a-z]*)?(?:[\s,\/|;-]*(N)\s*%)?`, all case-insensitive,
+  `N = [0-9]+(?:\.[0-9]+)?`;
   `k/M/B` multiply by 1e3/1e6/1e9 and round.
 * **Payload**: `{v:1, ts: arrived_time (or watch now), day: local YYYYMMDD of ts, act, today:{tok[,sess][,out]},
   week:{tok[,sess]}, s: first non-empty line of text_content verbatim, src:'notif'}`; no `model`, `month`,
@@ -245,3 +300,14 @@ JRRY v17 flags 0x100 (`app.js` 3102 B, `modules/usageStore.js` 2552 B, `pages/ma
 
 Same build command -> `out/com.claude.usage.prc` (= `out/app.prc`): sha1 `f836aa3494c1c3d91a70d2835383be0d33024737`, 22084 B; snapshots `app.js` 3102 B, `modules/usageStore.js` 5432 B (flags 0x101 = has regex literals, like Calculator's `calcOperation.js`), `pages/main/main.js` 6620 B, `service/usageService.js` 2616 B; `prc_tool list`:
 names known 9/9 in all 3 locales. Harness: **HARNESS PASS, 81 checks**. Not yet installed on the watch.
+
+## Built artifact (interactive week/day pages, 2026-11-01)
+
+`python -I -X utf8 scripts/app_build.py samples/claude_usage --jerry-snapshot <jerry17_build/jerry-snapshot.cmd>` ->
+`out/com.claude.usage.prc` (= `out/app.prc`): sha1 `59499f18ba6bb7a665061c3ccb5d1e2e197ae34c`, 38984 B; 7 snapshots
+(`app.js` 3102 B, `modules/usageFmt.js` 2938 B, `modules/usageStore.js` 6160 B, `pages/main/main.js` 7732 B,
+`pages/days/days.js` 3770 B, `pages/dayDetail/dayDetail.js` 3722 B, `service/usageService.js` 2616 B) and 3 layouts
+(`main.pld` 2419 B, `days.pld` 2809 B, `dayDetail.pld` 1155 B); `prc_tool list`: names known 14/14 in all 3 locales.
+Harness: **HARNESS PASS, 126 checks** (45 new: notification pct/Days parser, usageFmt helpers, weekly-limit row, tap
+-> navigateTo, days rows/bars/taps/back/empty/redraw, detail index sources/badge/share/back). Not yet installed on
+the watch.
