@@ -41,22 +41,29 @@ Percentages are rounded and clamped to 0..100 on the watch; null/absent -> `--`.
 = `json.dumps({"intent":30001,"data":payload,"taskId":-1})` (`scripts/push_usage_watch.py:73-75`).
 
 ### Widget ids (what `setData` addresses)
-`lbl_header`, `dot_live` (12x12 accent panel), `lbl_big` (80 px), `lbl_caption`, `tile_1..3` (#161616 panels),
-`lbl_t{1,2,3}_label` / `lbl_t{1,2,3}_value`, `bar_0..bar_6` (36 px panels; `bar_6` = today, accent; height is set at
-runtime with `rect:{x,y,width,height}`), `lbl_d0..lbl_d6` (weekday initials), `lbl_footer`, `lbl_wait`, `lbl_wait2`,
-`lbl_week` ("WEEK 42%", "WEEK ~83%" for `psrc` budget, "WEEK --"; amber >= 90 %), `lbl_sess` ("5h 12%", hidden when `sess.pct` is absent),
-`trk_week` (330x14 track at 40,302), `fill_week` (accent, width = round(330 * pct / 100), hidden below 2 px), `lbl_go`
-(">" hint), `btn_week` (transparent button 24,258 362x174 over the week row and bars, `bindtap: onWeekTap`),
-`img_logo` (imagebox 66,31 36x36, `images/claude_s.png`, static), `chat_bg` + `lbl_chat` ("CHAT" pill 135,462 140x34)
-and `btn_chat` (transparent button 110,456 190x46, `bindtap: onChatTap` -> `pages/chat/chat`); the footer sits at y 434.
+Look (2026-12 restyle, owner's picks from the round-3 mockups): home = C5 "ledger" with the V5 chat bubble, week = V4,
+day = G4 starburst, chat = V4 with the G4 mic ring, message = V5 without the trailing icon. Static glyphs are Pillow
+PNGs made by `tools/make_art.py` (also writes `pages/dayDetail/dayDetail.layout.json`); all dynamic text is Gilroy
+(`defaultFont` / `Gilroy-Bold.ttf`). Accent #DA7353, primary #F0EDE8. Every view sets `visible`/`hide` on every widget
+it owns (the layout "hidden" prop is unverified).
 
-`pages/days` ids: `lbl_title`, `lbl_back` ("<"), `rowbg_0..6` (#161616 row panels at y = 84 + 52 i, h 48),
-`lbl_day_0..6` ("Mon 26", today's = "Sun 01 *" in accent), `bar_0..6` (x 156, h 10, width = round(96 * day / max),
-min 2; `bar_6` accent in the layout because no runtime bg-colour prop is known), `lbl_tok_0..6`, `lbl_week` (footer),
-`lbl_empty`, tap targets `btn_back` (`onBackTap`) and `row_0..6` (`onRowTap`), drawn last.
-`pages/dayDetail` ids: `lbl_title` ("THURSDAY"), `lbl_back`, `badge_bg` + `lbl_badge` ("Today"), `lbl_big`,
-`lbl_caption`, `lbl_date` ("2026-10-29"), `lbl_share` ("44% of the week"), `trk_share` / `fill_share` (290 px = 100 %),
-`lbl_hint` ("< back"), `lbl_empty`, tap targets `btn_back`, `btn_back2` (`onBackTap`).
+`pages/main` (home): `lbl_big` (week %, Gilroy 224 px, right-aligned to x 305; up to 2 chars) / `lbl_big3` (150 px, for
+`100`, `~83`), `lbl_pct` / `lbl_pct3` (orange `%`, hidden for `--`), colour primary, amber >= 90 %, grey when stale;
+ledger rows `lbl_k1` "Resets" + `lbl_v1` (`week.resets_txt`, else `week.resets` as local `Thu 09:00`, else `--`),
+`lbl_k2` "Week" + `lbl_v2` "7 days" + `img_go` (chevron); `img_chat` (bubble) + `btn_chat` (`onChatTap`, always
+shown); `lbl_footer` (dim: `updated 3m ago`, `phone 5m ago`, `PC offline - 2h ago`, `+ ' - update app'` for v > 1;
+amber when late); `lbl_wait` / `lbl_wait2` (empty storage); `btn_week` (`onWeekTap`, over number + ledger).
+
+`pages/days` (week): `img_spark`, `img_title` ("Week" serif, static image), `lbl_total` (`week.tok`, `--` for a phone
+partial), per row i (y centre 170 + 45 i): `lbl_wd_i` / `lbl_dd_i` (today in accent), `trk_i` (grey track 166x20 at
+x 125), `bar_i` (fill; width 4 n - 2 with n = round(42 * frac), >= 1 tick when tok > 0, hidden at 0; `bar_6` accent in
+the layout), `mask_i` (static tick mask image), `lbl_tok_i`; `dot_today`; `lbl_empty`; tap targets `btn_back`,
+`row_0..6` (`onRowTap`).
+
+`pages/dayDetail` (day): `dial_base` (48 dim ticks), `tkw_0..47` (white) + `tko_0..47` (orange) tick images: k =
+round(48 * share / 100) ticks lit clockwise from 12, white 0..k-2 and orange k-1; `lbl_big` (number part, Gilroy-Bold
+54, centred at x 200), `lbl_unit` (suffix M/B/k, orange, x follows the number's width), footer `lbl_date` ("Wed 28" /
+"Today" / "Day -5") + `img_sep` (dot) + `lbl_share` ("39% of week"); `lbl_empty`; `btn_back`, `btn_back2`.
 
 ## Pages and navigation
 
@@ -214,61 +221,9 @@ Today -- | 7d 89% | 5h -- | resets Sun 16:59
 * **Ordering against PC pushes**: a push is compared with `tts` (not the phone's ts) when the stored payload is
   `notif-compact`, so the watch-clock ts of a phone line never makes the next PC push `older ts`. Any full payload
   (push or gist notification) replaces the compact one entirely.
-* **Display** (`pages/main`): `WEEK 89%` (amber >= 90) and the bar as usual; `week.resets_txt` sits right of the
-  WEEK label in `lbl_sess` when there is no 5-hour %, otherwise it is appended to the footer
-  (`phone 5m ago - Sun 16:59`). The footer says `phone <age>` for a compact payload; number dimming and the live dot
-  follow the age of the kept token data (`tts`). With `partial: 1` the big number, `SESS` and `7 DAYS` show `--`
-  and the caption reads `no token data`. `pages/days` shows `no daily data` (no `week.days`) and `7d -- - WEEK 89%`.
-
-### Shortcuts title shapes and the raw notification log
-
-What ANCS/NoiseFit hands over for a Shortcuts "Show Notification" is unconfirmed: iOS showed the banner with the app
-line "Show Notification", then the title, then the body, so the watch may get `title: "Show Notification"` (or
-`Shortcuts`, or empty) with our title as the first text line. Both handlers therefore treat an event as **generic**
-when its title is empty / `Shortcuts` / `Show Notification` / `com.apple.shortcuts` or its sender is `Shortcuts` /
-`com.apple.shortcuts`. For a generic event a first text line that repeats the app name is skipped, and the next line
-acts as the title: `Claude usage...` -> usage parser (full or compact) and never chat; `You` / `You: q` / `You q` ->
-chat `you`; `Claude` / `Claude: a` -> chat `claude` (marker removed from the text). Titles that start with `Claude`
-but are not exactly `Claude` (e.g. the shortcut name `Claude Watch`) still mean `claude`, unless the first text line
-is only a marker (`You`, `You:`, `Claude`), which wins. Other apps' notifications are untouched.
-
-Every event a listener receives (service or page fallback, `usageStore.listenNotifications`) is first appended,
-**before any matching**, to systemStorage `claude.notif.raw`: a JSON array of the last 3
-`{sender, title, text (first 120 chars), arrived_time}`, newest last. `pages/chat` shows the newest one as a two-line
-debug footer (`lbl_dbg1` `last: <title> | <sender>`, `lbl_dbg2` the text head with newlines as ` / `, 38 chars each,
-16 px), so the owner can read on the wrist what actually arrived.
-
-Open [?]: whether a `/user/apps` app may load `system.notification`; whether a second `onNotification` replaces the
-launcher's listener (then the watch's own message centre stops getting notifications while ours is registered;
-use the off switch); which `sender` tag a Shortcuts notification gets (irrelevant to us, we match on text) and
-whether the launcher's gates (`notificationEnable == 1`, iOS `senders` map) also apply natively before our callback;
-whether `arrived_time` is the watch clock (assumed); whether iOS truncates `text_content` (all four lines are about
-90 characters).
-
-## Chat ("Claude Watch" Shortcut thread)
-
-The owner's iPhone Shortcut **Claude Watch** does: Dictate Text, then **Ask Claude** (the Claude iOS app's own
-Shortcut action, on his subscription), then Show Notification (title `Claude`, body = answer), then Speak Text.
-Optionally a first Show Notification titled `You` carries the dictated question. NoiseFit mirrors both notifications
-to the watch, and the app keeps them as a chat thread. An iOS automation **"When <watch> connects (Bluetooth) ->
-run Claude Watch"** starts the Shortcut. The watch's ASK button triggers it by switching the watch's Bluetooth
-Classic radio off and on again.
-
-```
- watch: CHAT pill (main) -> pages/chat -> tap ASK
-   |  btlink.cycle(): bluetooth.close() -> link down (<=3 s) -> 0.5 s -> bluetooth.open() -> link up (<=15 s)
-   |                  (open() again 1.5 s after close() no matter what, then up to 3 retries 2 s apart while
-   |                   isPowerOn() is not true; state 'listening' busy 1 -> overlay "Reconnecting...")
-   v
- iPhone: HFP link reconnects -> automation "Bluetooth connected" -> Shortcut "Claude Watch"
-   |  Dictate Text (owner speaks; overlay "Listening... speak now", 20 s after the link is back)
-   |  [Show Notification title "You", body = question]   -> watch: thread += YOU,    phase 'waiting'
-   |  Ask Claude -> Show Notification title "Claude", body = answer
-   v                                                     -> watch: thread += CLAUDE, phase 'answered'
- watch: system.notification.onNotification (service, or the visible page as fallback)
-        -> chatStore.handleAny(ev): usageStore.handleNotification first (unchanged), then You/Claude -> 'claude.chat'
-        -> pages/chat redraws on systemStorage.onChange('claude.chat' / 'claude.chat.state')
-```
+* **Display** (`pages/main`): the big number shows the week % (amber >= 90); `Resets` shows `week.resets_txt`.
+  The footer says `phone <age>` for a compact payload. `pages/days` shows `no daily data` (no `week.days`) and
+  total `--`.
 
 * **Files**: `modules/chatStore.js` (store, routing, wrap/flatten helpers), `modules/btlink.js` (radio cycle),
   `pages/chat/chat.js` + `.layout.json`, `pages/chatDetail/chatDetail.js` + `.layout.json`. The service and the main
@@ -285,42 +240,23 @@ Classic radio off and on again.
   `arrived_time`, or the watch clock when that is missing. Text is trimmed and cut to **600** chars. The same `who` +
   `text` within **60 s** of an existing entry is dropped (`dup`). `claude.chat.state` = `{phase:
   "idle"|"listening"|"waiting"|"answered", t, busy: 0|1}`.
-* **Thread layout** (`pages/chat`): `lbl_title` "CLAUDE CHAT", `lbl_back` + `btn_back`, `lbl_link` (live link
-  state), `ln_0..ln_10` (11 single-line labels, x 30, y 92 + 26 i, 312x26, 22 px, left), `tap_0..tap_10`
-  (transparent buttons over the lines, `onLineTap`), `lbl_up`/`btn_up` and `lbl_dn`/`btn_dn` (right column, 5 lines
-  per tap), `lbl_empty`/`lbl_empty2`, `ask_bg` + `lbl_ask` + `btn_ask` (`onAskTap`), `lbl_phase`, and the overlay
-  `ov_bg`, `lbl_ov1..lbl_ov5`, `btn_ov` (`onOverlayTap`). The overlay covers the thread only, so ASK stays
-  reachable. Swipe right goes back; swipe down/up scrolls.
+* **Thread layout** (`pages/chat`): 8 slots (y centre 61 + 30 i), each one of: `div_i` (divider before every
+  message but the first), `tgy_i` ("You") or `spk_i` + `tgc_i` (spark + "Claude"), `ln_i` (text, 23 px; you light
+  grey, Claude warm white), `chev_i` (on the middle line of a message cut at 3 lines, which ends in `...`);
+  `tap_i` (transparent, `onLineTap` -> `pages/chatDetail`), `btn_up` / `btn_dn` (transparent right column, 4 lines
+  per tap), `scr_thumb` (scroll position, shown when the thread is longer than 8 slots), `lbl_link` (only when the
+  link is not ok+connected), `lbl_empty` / `lbl_empty2`, `img_ring` / `img_ring_on` (G4 mic ring, orange while
+  listening) + `btn_ask` (`onAskTap`), `lbl_phase` (`Tap to ask` / phase text), `lbl_dbg1` / `lbl_dbg2` (dim debug
+  footer), `btn_back`, and the overlay `ov_bg`, `lbl_ov1..lbl_ov5`, `btn_ov` (`onOverlayTap`). The overlay covers
+  the thread only, so ASK stays reachable. Swipe right goes back; swipe down/up scrolls.
 * **Text wrapping**: labels are treated as single-line [I] (no shipped layout shows a wrapping label; type 0x0d
-  "multi-line text box" exists but its props are unverified). So `chatStore.flatten()` turns each message into a tag
-  line (`YOU  09:41` / `CLAUDE  09:42`, blue / accent) plus its text, word-wrapped by `chatStore.wrap()` to **26
-  chars** per line. Words longer than 26 chars are cut. A message shows at most 8 lines here, and if it is longer
-  the 8th reads `... tap for more`. Curly quotes, dashes, the ellipsis and nbsp become ASCII; markdown `**`, `__`,
-  backticks and heading `#`s are dropped. The page shows the last 11 lines of that flat list (newest at the bottom),
-  and a new message scrolls back to the bottom.
-* **Detail** (`pages/chatDetail`): `lbl_title`, `ln_0..ln_13` (14 lines, y 80 + 26 i), `lbl_up`/`btn_up`,
-  `lbl_dn`/`btn_dn` (12 lines per step), `lbl_pos` ("lines 1-14 of 20"), `lbl_empty`, `lbl_back` + `btn_back`.
-  `navigateTo` passes `value: {index}`, and the page also leaves the index in `app.getInstance().selMsg`. An index
-  out of range shows the newest message.
-* **ASK safety** (`modules/btlink.js`, the launcher's own calls: `systemStorage.setItem('btFlag', 0|1)` +
-  `require('bluetooth').close()` / `.open()`, `getLinkState() == 1`, `isPowerOn()`,
-  `onStatusChange`/`offStatusChange`, all [C] from launcher bytecode). This toggles the **whole Classic radio**, not
-  one link. (1) **1.5 s after `close()`** (attempted or thrown) `open()` is called **unconditionally**, whatever the
-  callbacks, waits or the cycle's own `open()` did; a redundant `open()` on a radio that is already on is what the
-  launcher does on every load (`mainWindow.js@0x7d8 +79` [C]). Then every 2 s, up to **3 more** `open()` calls while
-  `isPowerOn()` is not true; a last check 2 s later only records the result. If `setTimeout` throws, these run at
-  once. (1b) `pages/chat` `onHide`/`onExit` and the service's `onDestory`/`onDestroy` call `btlink.ensureOn()`, which
-  calls `open()` when `isPowerOn()` reads false. (1c) Diagnosis: systemStorage `claude.chat.bt` =
-  `{t, close: {t, ok, err}, open: {t, ok, err, why, n}, check: {t, n, power}, ensure: {t, why, power, did}}` (watch
-  secs; `why` = `cycle` / `force` / `retry1..3` / `connect` / `ensure-hide|exit|svc`; `n` = `open()` calls since the
-  last `close()`).
-  (2) If `require('bluetooth')` is missing or `getState()` reports an error, the tap shows `BT API unavailable` and
-  changes nothing. (3) A tap while a cycle runs is ignored: state `listening` with `busy: 1` younger than 30 s, or
-  `btlink.busy()`. A second `cycle()` answers `{ok:false, err:'busy'}`. (4) The link state comes from `getState()`
-  on load, every 30 s and after a cycle, plus `btlink.watch()` (= `onStatusChange`), which is registered in `onShow`
-  and removed in `onHide`/`onExit`. (5) After the cycle the overlay shows "Listening... / speak now" for 20 s, or
-  until a `You`/`Claude` message arrives, or until it is tapped.
-* **Limits**: 40 messages, 600 chars each, 8 lines per message in the thread, 26 chars per line. iOS/ANCS may
+  "multi-line text box" exists but its props are unverified). So `pages/chat` `rowsOf()` turns each message into a
+  tag row ("You" / spark + "Claude") plus its text, word-wrapped by `chatStore.wrap()` to **23 chars** per line
+  (blank lines dropped), with a divider row before every message but the first. A message shows at most 3 lines
+  here; a longer one ends in `...` with a chevron. Curly quotes, dashes, the ellipsis and nbsp become ASCII;
+  markdown `**`, `__`, backticks and heading `#`s are dropped. The page shows the last 8 rows (newest at the
+  bottom), and a new message scrolls back to the bottom. `pages/chatDetail` wraps to 24 chars.
+* **Limits**: 40 messages, 600 chars each, 3 lines per message in the thread, 23 chars per line (24 in detail). iOS/ANCS may
   truncate `text_content` [?]. There is no reply path to Claude from the watch; the question is spoken to the phone.
 
 Open [?]: whether `require('bluetooth')` is reachable from a `/user/apps` app (the launcher is the only caller seen);
@@ -328,8 +264,8 @@ whether the iPhone automation fires on an HFP reconnect started by the watch (iO
 device, so expected, untested); whether Dictate Text starts without unlocking the phone; which title ANCS reports for
 a Shortcuts "Show Notification" (we assume the title set in the action, and also accept `You:`/`Claude:` body
 prefixes under an empty/`Shortcuts` title); whether the official Claude app's own notifications (title "Claude") also
-arrive and would be added as `claude` messages (expected and harmless); the real pixel width of defaultFont at 22 px
-(26 chars per 312 px assumes about 12 px/char; change `WRAP` in chat.js/chatDetail.js); swipe direction naming in
+arrive and would be added as `claude` messages (expected and harmless); the real pixel width of defaultFont at 23-25 px
+(23-24 chars per 290-330 px at 23-25 px; change `WRAP` in chat.js/chatDetail.js); swipe direction naming in
 `touch.PageTouchEvent` (down = older lines assumed); whether a hidden transparent button still takes taps (same
 assumption as the rest of the app); whether a second `onStatusChange` listener replaces the launcher's.
 

@@ -1,0 +1,10 @@
+{
+  "_doc": "Payload that reproduces the owner's photos of 2026-12-21 (main: '--', 'no data today - last 88M', SESS 3, 7 DAYS 1.4B, MONTH 88M, WEEK 87%, 'PC offline - 38d ago'; days: Mon 26 .. Sun 01; Wed 28 = 558M = 39% of the week). _sim.now = 38 days after ts.",
+  "_sim": {"now": "2026-12-09T12:00:00Z"},
+  "v": 1, "ts": 1793533200, "day": 20261101, "act": 0, "src": "push",
+  "today": {"tok": 88000000, "sess": 3},
+  "week": {"tok": 1429100000, "sess": 9, "pct": 87, "psrc": "api", "day0": 20261026,
+           "days": [0, 500352195, 558208590, 14475017, 37653304, 230400000, 88011000]},
+  "month": {"tok": 88000000},
+  "model": "fable-5.1"
+}

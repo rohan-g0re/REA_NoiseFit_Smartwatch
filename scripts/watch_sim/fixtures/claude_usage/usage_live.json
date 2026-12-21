@@ -1,0 +1,10 @@
+{
+  "_doc": "Fresh, fully populated payload relative to the simulated clock (@now = sim now in secs, @day = sim-local YYYYMMDD). Active session, live dot, 5h %, cost tile absent (MONTH shown).",
+  "v": 1, "ts": "@now-240", "day": "@day", "act": 1, "src": "push",
+  "today": {"tok": 154459232, "in": 3694, "out": 622050, "cache": 153833488, "sess": 2},
+  "week": {"tok": 1265148338, "sess": 6, "pct": 42, "psrc": "api", "day0": "@day-6",
+           "days": [61200000, 0, 500352195, 358208590, 14475017, 176453304, 154459232]},
+  "sess": {"pct": 12},
+  "month": {"tok": 4353325709},
+  "model": "fable-5.1"
+}

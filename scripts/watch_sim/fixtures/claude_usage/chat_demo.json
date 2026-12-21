@@ -1,0 +1,9 @@
+{
+  "_doc": "Restyle demo thread (the round3 mockups' exchange): an older pair, then 'Why does BLE drop on notify?' and a long multi-paragraph answer (truncated on the chat page, scrolls on the message page). Times relative to the sim clock.",
+  "_value": [
+    {"t": "@now-5400", "who": "you", "text": "How many tokens did I use this week?"},
+    {"t": "@now-5390", "who": "claude", "text": "About 1.4 billion across 9 sessions. Wednesday was the busiest day with 558 million."},
+    {"t": "@now-130", "who": "you", "text": "Why does BLE drop on notify?"},
+    {"t": "@now-120", "who": "claude", "text": "PersimWear needs an encrypted LE bond before 0x0813 notify works, so the watch drops the link when the laptop subscribes without one.\n\nRun ble_pair.py pair before connecting, then unpair so the iPhone reconnects. End every session with watch_release.py: it removes the LE bond and the classic Calling bond that Windows adds by itself, and turns the radio off.\n\nIf NoiseFit still says not paired, forget the watch on the phone, restart the watch and pair it again from NoiseFit."}
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "_doc": "Restyle demo payload (the round3 mockups' week: Mon 26 .. Sun 01 = 0 / 500M / 558M / 14.5M / 37.7M / 230M / 88M, 1.4B, weekly limit 87 %, resets Thu 09:00 New York). Fresh relative to the sim clock; _sim.now = Sun 2026-11-01 13:30 EST. Run with --tz America/New_York.",
+  "_sim": {"now": "2026-11-01T18:30:00Z"},
+  "v": 1, "ts": "@now-180", "day": 20261101, "act": 1, "src": "push",
+  "today": {"tok": 88011000, "in": 2100, "out": 401000, "cache": 87607900, "sess": 3},
+  "week": {"tok": 1428700000, "sess": 9, "pct": 87, "psrc": "api", "day0": 20261026, "resets": 1793887200,
+           "days": [0, 500352195, 558208590, 14475017, 37653304, 230000000, 88011000]},
+  "sess": {"pct": null},
+  "month": {"tok": 88011000},
+  "model": "fable-5.1"
+}

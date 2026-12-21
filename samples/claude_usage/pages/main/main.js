@@ -1,4 +1,4 @@
-// com.claude.usage pages/main/main.js -- the dark dashboard of docs/claude-app-design.md 5 plus the weekly-limit row.
+// com.claude.usage pages/main/main.js -- home: the weekly-limit % as one big number (C5 "ledger" restyle).
 // ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
 // Renders from systemStorage key KEY ({"rx": secs, "p": payload v1}, written on intent 30001 by
@@ -9,17 +9,16 @@
 // service's heartbeat (systemStorage 'claude.usage.svc' .n) says it is not listening, the page registers its own
 // require('system.notification').onNotification listener after NOTIF_CHECK_MS and always drops it in onHide/onExit.
 // Widget ids are those of main.layout.json; every update goes through this.setData({<id>: {props}}).
-// Weekly limit: lbl_week "WEEK 42%" / "WEEK --" (week.pct null/absent), fill_week width = pct% of the 330 px track,
-// lbl_sess "5h 12%" (sess.pct) only when present.  Tapping the week area (btn_week, bindtap onWeekTap) opens
-// pages/days/days with pm.navigateTo({url}) (Timer onClickCustomBtn / Calculator tipPress shape, watch-app-api.md 3.1).
-// Chat: the CHAT pill at the bottom (chat_bg + lbl_chat, transparent btn_chat, bindtap onChatTap) opens pages/chat/chat
-// the same way; it is shown in every state (also while waiting for the PC).  The page's fallback notification
-// listener routes through modules/chatStore.handleAny (usage first, unchanged; then 'You' / 'Claude' -> chat thread).
-// Phone partial update (src 'notif-compact', modules/usageStore mergeCompact): p.ts = when the phone line arrived,
-// p.tts = ts of the token data kept from the previous payload (absent with partial:1 = no token data at all).  Token
-// numbers / live dot / dimming follow the token age (tts); the footer reads 'phone 5m ago' from p.ts.  partial:1 ->
-// big number, 7 DAYS and SESS show '--' (caption 'no token data').  week.resets_txt ('Sun 16:59') is shown in lbl_sess
-// (right of the WEEK label) when there is no 5h %, otherwise appended to the footer.
+// Look (round3 mockup c5_ledger/01_home, chat bubble from v5_phase/01_home): lbl_big = week.pct ('87', '--' when
+// null, '~83' for psrc 'budget'; 3+ chars go to the smaller lbl_big3) with the orange superscript '%' (lbl_pct /
+// lbl_pct3, hidden for '--'); white, amber >= 90 %, grey when the payload is stale.  Ledger rows: 'Resets' |
+// lbl_v1 = week.resets_txt ('Sun 16:59', phone line) or week.resets (unix) as watch-local 'Thu 09:00', else '--';
+// 'Week' | '7 days >' opens pages/days/days (btn_week covers the number and both rows, bindtap onWeekTap,
+// pm.navigateTo({url}) = Timer onClickCustomBtn / Calculator tipPress shape, watch-app-api.md 3.1).  Row 3: the chat
+// bubble (img_chat; btn_chat, bindtap onChatTap -> pages/chat/chat, shown in every state) and lbl_footer, the dim
+// freshness line ('updated 3m ago', 'phone 5m ago', 'PC offline - 5h ago', amber when late/stale).
+// Phone partial update (src 'notif-compact', modules/usageStore mergeCompact): p.ts = when the phone line arrived; the
+// % and the resets text come from it, so the number's staleness follows p.ts.
 (function () {
   var KEY = 'claude.usage.last';
   var HEARTBEAT_KEY = 'claude.usage.svc';
@@ -27,24 +26,18 @@
   var TICK_MS = 60000;                    // age text is minute-granular; timer runs only while shown (design 3)
   var DASH = '--';                        // ASCII stand-ins for the design's em dash / middle dot: defaultFont
   var SEP = ' - ';                        // glyph coverage for U+2014 / U+00B7 is unverified
-  var C_PRIMARY = 0xffffffff;
-  var C_SECONDARY = 0xff9a9a9a;
-  var C_DIM = 0xff5a5a5a;
-  var C_ACCENT = 0xffd97757;
+  var C_PRIMARY = 0xfff0ede8;             // warm off-white of the mockups
+  var C_SECONDARY = 0xff8e8e8e;
+  var C_DIM = 0xff6a6a6a;
   var C_AMBER = 0xffe0a040;
   var FRESH_S = 20 * 60;
   var STALE_S = 2 * 3600;
-  var BAR_X0 = 43, BAR_PITCH = 48, BAR_W = 36, BAR_BOTTOM = 402, BAR_MAX = 70, BAR_MIN = 2;
-  var TRK_X = 40, TRK_Y = 302, TRK_W = 330, TRK_H = 14;   // weekly-limit track (trk_week); fill_week = pct% of it
   var DAYS_URL = 'pages/days/days';
   var CHAT_URL = 'pages/chat/chat';
   var NAV_GAP_MS = 800;                   // ignore a second tap this soon after a navigation (double push) [I]
-  var DAY_LETTERS = 'SMTWTFS';
-  var DATA_IDS = ['lbl_header', 'dot_live', 'lbl_big', 'lbl_caption', 'tile_1', 'tile_2', 'tile_3',
-    'lbl_t1_label', 'lbl_t1_value', 'lbl_t2_label', 'lbl_t2_value', 'lbl_t3_label', 'lbl_t3_value',
-    'bar_0', 'bar_1', 'bar_2', 'bar_3', 'bar_4', 'bar_5', 'bar_6',
-    'lbl_d0', 'lbl_d1', 'lbl_d2', 'lbl_d3', 'lbl_d4', 'lbl_d5', 'lbl_d6', 'lbl_footer',
-    'lbl_week', 'lbl_sess', 'trk_week', 'fill_week', 'lbl_go', 'btn_week'];
+  var WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  var DATA_IDS = ['lbl_big', 'lbl_big3', 'lbl_pct', 'lbl_pct3', 'lbl_k1', 'lbl_v1', 'lbl_k2', 'lbl_v2', 'img_go',
+    'lbl_footer', 'btn_week'];
 
   var touch = null;
   var transitions = null;
@@ -90,11 +83,6 @@
     return v < 0 ? 0 : (v > 100 ? 100 : v);
   }
 
-  function money(cents) {
-    if (cents < 10000) { return '$' + (cents / 100).toFixed(2); }
-    return '$' + String(Math.floor(cents / 100));
-  }
-
   function ageText(age) {
     if (age < 60) { return 'just now'; }
     if (age < 3600) { return Math.floor(age / 60) + 'm ago'; }
@@ -113,90 +101,65 @@
     return obj;
   }
 
-  // weekday letter of payload day YYYYMMDD minus `back` days (calendar arithmetic in UTC: no tz involved)
-  function dayLetter(day, back) {
-    var y = Math.floor(day / 10000), m = Math.floor(day / 100) % 100, d = day % 100;
-    var wd = new Date(Date.UTC(y, m - 1, d - back)).getUTCDay();
-    return isFinite(wd) ? DAY_LETTERS.charAt(wd) : '';
+  function two(n) { return n < 10 ? '0' + n : String(n); }
+
+  // week.resets (unix secs) -> watch-local 'Thu 09:00'; '' when absent / invalid
+  function resetsText(w) {
+    var d;
+    if (typeof w.resets_txt === 'string' && w.resets_txt.length > 0) { return w.resets_txt.slice(0, 12); }
+    if (!isInt(w.resets) || w.resets <= 0) { return ''; }
+    d = new Date(w.resets * 1000);
+    if (!isFinite(d.getTime())) { return ''; }
+    return WD[d.getDay()] + ' ' + two(d.getHours()) + ':' + two(d.getMinutes());
   }
 
   function show(bag) { bag.visible = true; return bag; }
 
   // Pure function: stored record + watch clock -> {widgetId: props}.  Exported on the page for tests.
   function view(rec, nowMs) {
-    var out = {}, i, p, t, w, age, now, clockOk, d, watchDay, fresh, stale, late, newDay, numCol, cap, foot;
-    var days, max, h, ok, v3, l3, pct, spct, fw, compact, partial, tAge, tFresh, tStale, rt;
-    out.chat_bg = show({}); out.lbl_chat = show({}); out.btn_chat = show({});   // chat entry: always available
+    var out = {}, i, p, w, age, now, clockOk, d, late, stale, compact, pct, big, col, rt, foot;
+    out.img_chat = show({}); out.btn_chat = show({});    // chat entry: always available
     if (!rec) {
       for (i = 0; i < DATA_IDS.length; i++) { out[DATA_IDS[i]] = { hide: true }; }
       out.lbl_wait = { visible: true, value: 'Waiting for PC' };
       out.lbl_wait2 = { visible: true, value: 'run push_usage_watch.py' };
       return out;
     }
-    p = rec.p; t = p.today; w = p.week;
+    p = rec.p; w = p.week;
     now = Math.floor(nowMs / 1000);
     d = new Date(nowMs);
     age = now - p.ts;
     clockOk = d.getFullYear() >= 2025 && age >= -300;
     if (!clockOk) { age = 0; }
     if (age < 0) { age = 0; }
-    fresh = age < FRESH_S;
     late = clockOk && age >= FRESH_S && age < STALE_S;
     stale = clockOk && age >= STALE_S;
-    watchDay = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
-    newDay = clockOk && isInt(p.day) && watchDay !== p.day;
     compact = p.src === 'notif-compact';
-    partial = p.partial === 1;
-    // token data age: a phone partial update keeps older token numbers (p.tts)
-    tAge = (compact && isInt(p.tts) && clockOk) ? now - p.tts : age;
-    if (tAge < 0) { tAge = 0; }
-    tFresh = tAge < FRESH_S;
-    tStale = clockOk && tAge >= STALE_S;
-    numCol = tStale ? C_SECONDARY : C_PRIMARY;
 
     out.lbl_wait = { hide: true };
     out.lbl_wait2 = { hide: true };
-    out.lbl_header = show({ value: 'CLAUDE' + SEP + 'TODAY' });
-    out.dot_live = (tFresh && !partial && p.act === 1) ? { visible: true } : { hide: true };
-
-    if (partial) {
-      cap = 'no token data';
+    // weekly limit (week.pct): the big number; week.psrc 'budget' = estimate -> '~83' (docs/claude-app-design.md 2)
+    pct = clampPct(w.pct);
+    big = pct === null ? DASH : (w.psrc === 'budget' ? '~' : '') + pct;
+    col = stale ? C_SECONDARY : (pct !== null && pct >= 90 ? C_AMBER : C_PRIMARY);
+    if (big.length <= 2) {
+      out.lbl_big = show({ value: big, foreground: col });
+      out.lbl_big3 = { hide: true };
+      out.lbl_pct = pct === null ? { hide: true } : show({});
+      out.lbl_pct3 = { hide: true };
     } else {
-      cap = newDay ? 'no data today' + SEP + 'last ' + human(t.tok) : 'tokens today';
+      out.lbl_big = { hide: true };
+      out.lbl_big3 = show({ value: big, foreground: col });
+      out.lbl_pct = { hide: true };
+      out.lbl_pct3 = show({});
     }
-    if (isInt(p.v) && p.v > 1) { cap = cap + SEP + 'update app'; }
-    out.lbl_big = show({ value: (newDay || partial) ? DASH : human(t.tok), foreground: numCol });
-    out.lbl_caption = show({ value: cap });
-
-    out.tile_1 = show({}); out.tile_2 = show({}); out.tile_3 = show({});
-    out.lbl_t1_label = show({ value: 'SESS' });
-    out.lbl_t1_value = show({ value: isInt(t.sess) ? String(t.sess) : DASH, foreground: numCol });
-    out.lbl_t2_label = show({ value: '7 DAYS' });
-    out.lbl_t2_value = show({ value: partial ? DASH : human(w.tok), foreground: numCol });
-    if (isInt(t.cost_cents)) {
-      l3 = 'COST'; v3 = money(t.cost_cents);
-    } else {
-      l3 = 'MONTH'; v3 = (isObj(p.month) && isInt(p.month.tok)) ? human(p.month.tok) : DASH;
-    }
-    out.lbl_t3_label = show({ value: l3 });
-    out.lbl_t3_value = show({ value: v3, foreground: numCol });
-
-    days = w.days;
-    ok = days instanceof Array && days.length === 7;
-    max = 0;
-    for (i = 0; ok && i < 7; i++) {
-      if (typeof days[i] !== 'number' || !isFinite(days[i]) || days[i] < 0) { ok = false; } else if (days[i] > max) { max = days[i]; }
-    }
-    for (i = 0; i < 7; i++) {
-      if (ok) {
-        h = max > 0 ? Math.round(BAR_MAX * days[i] / max) : 0;
-        if (h < BAR_MIN) { h = BAR_MIN; }
-        out['bar_' + i] = show({ rect: { x: BAR_X0 + i * BAR_PITCH, y: BAR_BOTTOM - h, width: BAR_W, height: h } });
-      } else {
-        out['bar_' + i] = { hide: true };
-      }
-      out['lbl_d' + i] = (ok && isInt(p.day)) ? show({ value: dayLetter(p.day, 6 - i) }) : { hide: true };
-    }
+    rt = resetsText(w);
+    out.lbl_k1 = show({});
+    out.lbl_v1 = show({ value: rt === '' ? DASH : rt });
+    out.lbl_k2 = show({});
+    out.lbl_v2 = show({});
+    out.img_go = show({});
+    out.btn_week = show({});
 
     if (!clockOk) {
       foot = 'updated ' + DASH;
@@ -207,27 +170,8 @@
     } else {
       foot = 'updated ' + ageText(age);
     }
-    // weekly limit (week.pct) as "WEEK 42%" + a filled bar; 5-hour session % (sess.pct) as a small line
-    pct = clampPct(w.pct);
-    // week.psrc 'budget' = estimate from a configured token budget -> '~83%' (docs/claude-app-design.md 2)
-    out.lbl_week = show({ value: 'WEEK ' + (pct === null ? DASH : (w.psrc === 'budget' ? '~' : '') + pct + '%'),
-                          foreground: pct !== null && pct >= 90 ? C_AMBER : numCol });
-    out.trk_week = show({});
-    fw = pct === null ? 0 : Math.round(TRK_W * pct / 100);
-    out.fill_week = fw >= 2 ? show({ rect: { x: TRK_X, y: TRK_Y, width: fw, height: TRK_H } }) : { hide: true };
-    spct = isObj(p.sess) ? clampPct(p.sess.pct) : null;
-    rt = (typeof w.resets_txt === 'string' && w.resets_txt.length > 0) ? w.resets_txt.slice(0, 12) : null;
-    if (spct !== null) {
-      out.lbl_sess = show({ value: '5h ' + spct + '%' });
-      if (rt !== null) { foot = foot + SEP + rt; }
-    } else {
-      out.lbl_sess = rt === null ? { hide: true } : show({ value: rt });
-    }
-    out.lbl_go = show({});
-    out.btn_week = show({});
-
-    if (clockOk && !stale && !compact && typeof p.model === 'string' && p.model.length > 0) { foot = foot + SEP + p.model.slice(0, 16); }
-    out.lbl_footer = show({ value: foot, foreground: (late || stale) ? C_AMBER : C_SECONDARY });
+    if (isInt(p.v) && p.v > 1) { foot = foot + SEP + 'update app'; }
+    out.lbl_footer = show({ value: foot, foreground: (late || stale) ? C_AMBER : C_DIM });
     return out;
   }
 
@@ -348,22 +292,23 @@
       }
       try { this.publishShown(bag); } catch (e4) {}
     },
-    // Remember the big-number string just handed to setData (null while lbl_big is hidden) so app.js can put it
+    // Remember the big-number string just handed to setData (lbl_big or lbl_big3; null while both are hidden) so app.js can put it
     // in its reply as proof of rendering: app.js reads pm.getPageObject().lastShown; the app instance copy
     // (app.getInstance(), [I] = the App object) is a fallback in case getPageObject() returns a wrapper.
     publishShown: function (bag) {
       var s = null, inst = null;
       try {
         if (bag && bag.lbl_big && !bag.lbl_big.hide && bag.lbl_big.value !== undefined) { s = String(bag.lbl_big.value); }
+        else if (bag && bag.lbl_big3 && !bag.lbl_big3.hide && bag.lbl_big3.value !== undefined) { s = String(bag.lbl_big3.value); }
       } catch (e) { s = null; }
       this.lastShown = s;
       try { inst = app.getInstance(); } catch (e1) { inst = null; }
       try { if (inst && typeof inst === 'object') { inst.lastShown = s; } } catch (e2) {}
     },
-    // bindtap of btn_week (transparent button over the weekly-limit row and the 7 bars)
+    // bindtap of btn_week (transparent button over the big number and the Resets / Week rows)
     // [C] Timer mainWindow onTimeBtnClick func@0x370: transitions.appOrPageEnterAnim(true); pm.navigateTo({url, value})
     onWeekTap: function (e) { this.goTo(e, DAYS_URL); },
-    // bindtap of btn_chat (transparent button over the CHAT pill) -> pages/chat/chat
+    // bindtap of btn_chat (transparent button over the chat bubble) -> pages/chat/chat
     onChatTap: function (e) { this.goTo(e, CHAT_URL); },
     goTo: function (e, url) {
       var t = 0;

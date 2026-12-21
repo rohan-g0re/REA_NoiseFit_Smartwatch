@@ -119,10 +119,17 @@ function tick() { var k; for (k in TIMERS) { if (TIMERS.hasOwnProperty(k)) { TIM
 """
 
 
+def _exe(path):
+    """Windows builds (scripts/jerry_build_win.py) carry a .exe suffix."""
+    if os.name == "nt" and not os.path.exists(path) and os.path.exists(path + ".exe"):
+        return path + ".exe"
+    return path
+
+
 class Harness(object):
     def __init__(self, jbin, verbose=False):
-        self.gen = os.path.join(jbin, "jerry-snapshot")
-        self.run_bin = os.path.join(jbin, "jerry")
+        self.gen = _exe(os.path.join(jbin, "jerry-snapshot"))
+        self.run_bin = _exe(os.path.join(jbin, "jerry"))
         self.tmp = tempfile.mkdtemp(prefix="cu_harness_")
         self.verbose = verbose
         self.fails = 0
@@ -199,12 +206,17 @@ class Harness(object):
 
 def last_setdata(ev, which="SETDATA"):
     """Merge of every setData call of one page (tag SETDATA = main, SETDATA_DAYS, SETDATA_DETAIL), later calls win
-    per widget."""
+    per widget; a later 'visible' drops an earlier 'hide' and vice versa, so the merge is the widget's final state."""
     m = {}
     for tag, v in ev:
         if tag == which:
             for k, props in v.items():
-                m.setdefault(k, {}).update(props)
+                d = m.setdefault(k, {})
+                if "visible" in props:
+                    d.pop("hide", None)
+                if "hide" in props:
+                    d.pop("visible", None)
+                d.update(props)
     return m
 
 
@@ -255,11 +267,20 @@ def real_payload(up):
     return up.build_payload(agg, msgs, agg["last_7d"]["total"], now=now)
 
 
+def big_of(week):
+    """Expected home big number for a payload's week (pages/main view)."""
+    v = week.get("pct")
+    if not isinstance(v, (int, float)):
+        return "--"
+    v = max(0, min(100, int(round(v))))
+    return ("~" if week.get("psrc") == "budget" else "") + str(v)
+
+
 def main(argv):
     jbin = DEFAULT_BIN
     if "--jerry-bin" in argv:
         jbin = argv[argv.index("--jerry-bin") + 1]
-    if not os.path.exists(os.path.join(jbin, "jerry")):
+    if not os.path.exists(_exe(os.path.join(jbin, "jerry"))):
         print("jerry binaries not found in %s (pass --jerry-bin DIR)" % jbin)
         return 2
     h = Harness(jbin, verbose="-v" in argv)
@@ -273,7 +294,9 @@ def main(argv):
     h.check("empty: subscribeMsg reciver == 'com.claude.usage'", final(ev, "SUBSCRIBE") == "com.claude.usage")
     h.check("empty: 'Waiting for PC' shown", sd.get("lbl_wait", {}).get("value") == "Waiting for PC"
             and sd["lbl_wait"].get("visible") is True)
-    h.check("empty: data widgets hidden", all(sd.get(i, {}).get("hide") for i in ("lbl_big", "bar_6", "tile_1")))
+    h.check("empty: data widgets hidden, chat bubble shown",
+            all(sd.get(i, {}).get("hide") for i in ("lbl_big", "lbl_big3", "lbl_v1", "btn_week", "lbl_footer"))
+            and sd.get("img_chat", {}).get("visible") is True and sd.get("btn_chat", {}).get("visible") is True)
     h.check("empty: 60 s ticker started in onShow", final(ev, "SETINTERVAL") == 60000)
     h.check("empty: nothing written to storage", final(ev, "STORE") == {} and rc == 0)
 
@@ -284,15 +307,21 @@ def main(argv):
     h.check("msg: storage key claude.usage.last = {rx, p: payload + src:'push'}",
             rec is not None and rec.get("p") == dict(PAYLOAD, src="push") and rec.get("rx") == NOW)
     sd = last_setdata(ev)
-    want = {"lbl_big": "154M", "lbl_caption": "tokens today", "lbl_t1_value": "1", "lbl_t2_value": "1.3B",
-            "lbl_t3_label": "MONTH", "lbl_t3_value": "4.4B", "lbl_footer": "updated 2m ago - fable-5.1",
-            "lbl_d6": "S", "lbl_d0": "M"}
+    want = {"lbl_big": "--", "lbl_v1": "--", "lbl_footer": "updated 2m ago"}
     got = dict((k, sd.get(k, {}).get("value")) for k in want)
-    h.check("msg: texts after delivery", got == want, "" if got == want else q(got))
-    h.check("msg: wait labels hidden, live dot visible", sd["lbl_wait"].get("hide") and sd["dot_live"].get("visible"))
-    bars = [sd["bar_%d" % i]["rect"]["height"] for i in range(7)]
-    h.check("msg: bar heights (70 * day / max, min 2)", bars == [2, 2, 63, 70, 2, 5, 19], q(bars))
-    h.check("msg: bar_3 rect", sd["bar_3"]["rect"] == {"x": 187, "y": 332, "width": 36, "height": 70})
+    h.check("msg: texts after delivery (no week.pct -> '--', no resets -> '--')", got == want,
+            "" if got == want else q(got))
+    h.check("msg: wait labels hidden, '%' hidden for '--', rows + week button shown",
+            sd["lbl_wait"].get("hide") and sd["lbl_pct"].get("hide") is True and sd["lbl_big3"].get("hide") is True
+            and sd["lbl_k1"].get("visible") is True and sd["btn_week"].get("visible") is True
+            and sd["lbl_footer"].get("foreground") == 0xff6a6a6a)
+    RES = calendar.timegm((2026, 11, 5, 9, 0, 0))      # Thu 09:00 (the jerry host runs in UTC)
+    sd = last_setdata(h.run(cu, lifecycle, store=stored(dict(PAYLOAD, week=dict(PAYLOAD["week"], pct=87, resets=RES))),
+                            label="pct87")[1])
+    h.check("msg: week.pct 87 -> big '87' + '%', resets unix -> 'Thu 09:00'",
+            sd["lbl_big"].get("value") == "87" and sd["lbl_big"].get("foreground") == 0xfff0ede8
+            and sd["lbl_pct"].get("visible") is True and sd["lbl_pct3"].get("hide") is True
+            and sd["lbl_v1"].get("value") == "Thu 09:00", q([sd.get("lbl_big"), sd.get("lbl_v1")]))
     h.check("msg: onHide clears ticker, onExit unsubscribes same object",
             final(ev, "CLEARINTERVAL") is not None and final(ev, "UNSUBSCRIBE") is True)
     h.check("msg: taskId -1 -> no reply (sendMsg not called)", not [1 for t, _ in ev if t == "SENDMSG"])
@@ -304,9 +333,9 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire(PAYLOAD, task_id=7)), label="reply")
     rs = replies(ev)
     want_r = {"packageName": "local.control", "sender": "com.claude.usage",
-              "message": {"intent": 30001, "data": {"ok": 1, "v": 1, "ts": PAYLOAD["ts"], "rx": NOW, "shown": "154M",
+              "message": {"intent": 30001, "data": {"ok": 1, "v": 1, "ts": PAYLOAD["ts"], "rx": NOW, "shown": "--",
                                                     "page": "pages/main/main"}, "taskId": 7}}
-    h.check("reply: one sendMsg to local.control {ok,v,ts,rx,shown:'154M',page}, taskId 7",
+    h.check("reply: one sendMsg to local.control {ok,v,ts,rx,shown:'--',page}, taskId 7",
             len(rs) == 1 and rs[0] == want_r, "" if rs == [want_r] else q(rs))
     tags = [t for t, _ in ev]
     i_set = max(i for i, t in enumerate(tags) if t == "SETITEM")
@@ -324,7 +353,7 @@ def main(argv):
                    "{ PO.refresh(); } }; };\ndeliver(%s);\n" % q(wire(PAYLOAD, task_id=9)), label="wrapper")
     rs = replies(ev)
     h.check("reply via page wrapper: shown from app.getInstance().lastShown",
-            len(rs) == 1 and rs[0]["message"]["data"]["shown"] == "154M")
+            len(rs) == 1 and rs[0]["message"]["data"]["shown"] == "--")
     rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire(dict(PAYLOAD, ts=NOW - 9999), task_id=10)),
                    store=stored(PAYLOAD), label="rejreply")
     rs = replies(ev)
@@ -354,48 +383,49 @@ def main(argv):
         sd = last_setdata(ev)
         h.check("usage_payload.build_payload output: valid, accepted, rendered",
                 up.validate(p_real) == [] and rec is not None and rec["p"] == dict(p_real, src="push")
-                and sd["lbl_big"].get("value") == up.cu.human(p_real["today"]["tok"])
-                and sd["lbl_t2_value"].get("value") == up.cu.human(p_real["week"]["tok"]),
-                "today %s" % up.cu.human(p_real["today"]["tok"]))
+                and (sd.get("lbl_big", {}).get("value") if not sd.get("lbl_big", {}).get("hide")
+                     else sd.get("lbl_big3", {}).get("value")) == big_of(p_real["week"])
+                and sd["lbl_footer"].get("value", "").startswith("updated "),
+                q([big_of(p_real["week"]), sd.get("lbl_big"), sd.get("lbl_big3"), sd.get("lbl_footer")]))
 
     # 3. relaunch from storage only (no message) -> same screen
     rc, ev = h.run(cu, lifecycle, store=good_store, now=NOW + 47 * 60, label="relaunch")
     sd = last_setdata(ev)
-    h.check("relaunch(+47m): renders stored 154M, amber late footer",
-            sd["lbl_big"].get("value") == "154M" and sd["lbl_footer"].get("value") == "updated 49m ago - fable-5.1"
-            and sd["lbl_footer"].get("foreground") == 0xffe0a040 and sd["dot_live"].get("hide") is True)
+    h.check("relaunch(+47m): renders the stored record, amber late footer",
+            sd["lbl_big"].get("value") == "--" and sd["lbl_footer"].get("value") == "updated 49m ago"
+            and sd["lbl_footer"].get("foreground") == 0xffe0a040 and sd["lbl_k1"].get("visible") is True)
     h.check("relaunch: no storage write", not [1 for t, _ in ev if t == "SETITEM"])
     rc, ev = h.run(cu, lifecycle + "TIMERS_FIRED = 1; NOW_MS += 3600000; tick();\n", store=good_store,
                    label="tick")
     sd = last_setdata(ev)
-    h.check("ticker: +1h -> footer updates to 1h ago", sd["lbl_footer"].get("value") == "updated 1h ago - fable-5.1")
+    h.check("ticker: +1h -> footer updates to 1h ago", sd["lbl_footer"].get("value") == "updated 1h ago")
 
     # 4. design-doc fixtures (docs/claude-app-design.md 6)
     def screen(p, now=NOW, label="f"):
         return last_setdata(h.run(cu, lifecycle, store=stored(p), now=now, label=label)[1])
-    sd = screen(PAYLOAD, now=PAYLOAD["ts"] + 5 * 3600, label="stale")
-    h.check("stale(5h): 'PC offline - 5h ago', numbers dimmed",
-            sd["lbl_footer"].get("value") == "PC offline - 5h ago" and sd["lbl_big"].get("foreground") == 0xff9a9a9a)
+    P42 = dict(PAYLOAD, week=dict(PAYLOAD["week"], pct=42))
+    sd = screen(P42, now=PAYLOAD["ts"] + 5 * 3600, label="stale")
+    h.check("stale(5h): 'PC offline - 5h ago' amber, number dimmed",
+            sd["lbl_footer"].get("value") == "PC offline - 5h ago" and sd["lbl_footer"].get("foreground") == 0xffe0a040
+            and sd["lbl_big"].get("value") == "42" and sd["lbl_big"].get("foreground") == 0xff8e8e8e)
     sd = screen(PAYLOAD, now=PAYLOAD["ts"] + 3 * 86400, label="days")
     h.check("stale(3d): '3d ago'", sd["lbl_footer"].get("value") == "PC offline - 3d ago")
-    p = dict(PAYLOAD, day=DAY - 1)
-    sd = screen(p, label="newday")
-    h.check("new day: big '--', caption 'no data today - last 154M'",
-            sd["lbl_big"].get("value") == "--" and sd["lbl_caption"].get("value") == "no data today - last 154M")
-    p = dict(PAYLOAD, month={"tok": 12345678901})
-    h.check("huge month.tok -> 12.3B", screen(p, label="huge")["lbl_t3_value"].get("value") == "12.3B")
+    sd = screen(dict(P42, day=DAY - 1), label="newday")
+    h.check("new day: the weekly % still shows ('42')", sd["lbl_big"].get("value") == "42")
+    sd = screen(dict(PAYLOAD, week=dict(PAYLOAD["week"], pct=100)), label="p100")
+    h.check("pct 100 -> 3 chars: lbl_big3 '100' amber + lbl_pct3, lbl_big hidden",
+            sd["lbl_big3"].get("value") == "100" and sd["lbl_big3"].get("foreground") == 0xffe0a040
+            and sd["lbl_pct3"].get("visible") is True and sd["lbl_big"].get("hide") is True
+            and sd["lbl_pct"].get("hide") is True)
     p = dict(PAYLOAD, v=2, extra={"x": 1})
     h.check("v=2 + unknown keys: renders, 'update app' hint",
-            screen(p, label="v2")["lbl_caption"].get("value") == "tokens today - update app")
-    p = json.loads(q(PAYLOAD)); p["today"]["cost_cents"] = 294
-    sd = screen(p, label="cost")
-    h.check("cost_cents=294 -> tile 3 'COST' '$2.94'",
-            sd["lbl_t3_label"].get("value") == "COST" and sd["lbl_t3_value"].get("value") == "$2.94")
+            screen(p, label="v2")["lbl_footer"].get("value") == "updated 2m ago - update app")
+    sd = screen(dict(PAYLOAD, week=dict(PAYLOAD["week"], pct=83, psrc="budget")), label="budget")
+    h.check("psrc budget -> '~83' (lbl_big3)", sd["lbl_big3"].get("value") == "~83" and sd["lbl_big"].get("hide"))
     p = json.loads(q(PAYLOAD)); del p["week"]["days"]; del p["model"]; del p["today"]["sess"]
     sd = screen(p, label="missing")
-    h.check("missing days/model/sess: bars hidden, '--' sess, footer w/o model",
-            sd["bar_0"].get("hide") and sd["lbl_t1_value"].get("value") == "--"
-            and sd["lbl_footer"].get("value") == "updated 2m ago")
+    h.check("missing days/model/sess: renders, footer 'updated 2m ago'",
+            sd["lbl_big"].get("value") == "--" and sd["lbl_footer"].get("value") == "updated 2m ago")
     sd = screen(dict(PAYLOAD, ts=NOW + 3600), label="future")
     h.check("clock behind payload (age < -300 s): 'updated --'", sd["lbl_footer"].get("value") == "updated --")
 
@@ -487,8 +517,9 @@ def main(argv):
             and final(ev, "NLIST") == 1)
     tags = [t for t, _ in ev]
     i_set = [i for i, (t, v) in enumerate(ev) if t == "SETITEM" and v[0] == KEY]
-    i_big = [i for i, (t, v) in enumerate(ev) if t == "SETDATA" and v.get("lbl_big", {}).get("value") == "154M"]
-    h.check("app+svc: service-received push redraws page via onChange (154M)",
+    i_big = [i for i, (t, v) in enumerate(ev) if t == "SETDATA"
+             and v.get("lbl_footer", {}).get("value") == "updated 2m ago" and v.get("lbl_big", {}).get("visible")]
+    h.check("app+svc: service-received push redraws page via onChange ('updated 2m ago')",
             "ONCHANGE" in tags and bool(i_set) and bool(i_big) and i_big[-1] > i_set[0])
     rs = [v for t, v in ev if t == "SENDMSG"]
     h.check("app+svc: reply from the service, page 'service', shown null",
@@ -505,9 +536,9 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle + "deliver(%s);\nA.onExit({});\n" % q(wire(PAYLOAD, task_id=24)),
                    svc_mode="fail", label="svcfail")
     rs = [v for t, v in ev if t == "SENDMSG"]
-    h.check("fallback: serviceStart fail -> app subscribes, page reply 154M",
+    h.check("fallback: serviceStart fail -> app subscribes, page reply = the big number",
             final(ev, "SUBSCRIBE") == "com.claude.usage" and len(rs) == 1
-            and rs[0]["message"]["data"]["shown"] == "154M" and rs[0]["message"]["data"]["page"] == "pages/main/main"
+            and rs[0]["message"]["data"]["shown"] == big_of(PAYLOAD["week"]) and rs[0]["message"]["data"]["page"] == "pages/main/main"
             and final(ev, "UNSUBSCRIBE") is True, q(rs))
     rc, ev = h.run(cu, lifecycle + "OUT('BEFORE', SUBS.length);\nrunTimeouts();\nOUT('AFTER', SUBS.length);\n",
                    svc_mode="silent", label="svcsilent")
@@ -610,9 +641,9 @@ def main(argv):
                    label="npage")
     sd = last_setdata(ev)
     tags = [t for t, _ in ev]
-    h.check("notif page fallback: no service listener -> page registers after 1.5 s, renders 199M",
+    h.check("notif page fallback: no service listener -> page registers after 1.5 s, renders it",
             final(ev, "NL0") == 0 and final(ev, "NL") == 1 and final(ev, "PR") == "ok"
-            and sd.get("lbl_big", {}).get("value") == "199M" and sd.get("lbl_t2_value", {}).get("value") == "1.3B")
+            and sd.get("lbl_big", {}).get("value") == "--" and sd.get("lbl_footer", {}).get("value") == "updated just now")
     h.check("notif page fallback: onHide offNotification(same object), later events not received",
             final(ev, "NL2") == 0 and final(ev, "OFFNOTIF") is True and "NONOTIF" in tags[tags.index("MARK"):])
     rc, ev = h.run(cu, lifecycle + "MODS['system.notification'].onNotification = function () { throw new Error('x'); };"
@@ -657,9 +688,10 @@ def main(argv):
                    svc_mode="silent", label="nrender")
     sd = last_setdata(ev)
     sdd = last_setdata(ev, "SETDATA_DAYS")
-    h.check("notif with pct + Days -> main 'WEEK 42%', days page rows from the notification",
-            sd.get("lbl_week", {}).get("value") == "WEEK 42%" and sdd.get("lbl_tok_3", {}).get("value") == "558M"
-            and sdd.get("lbl_day_6", {}).get("value") == "Sun 01 *", q([sd.get("lbl_week"), sdd.get("lbl_tok_3")]))
+    h.check("notif with pct + Days -> main big '42', days page rows from the notification",
+            sd.get("lbl_big", {}).get("value") == "42" and sdd.get("lbl_tok_3", {}).get("value") == "558M"
+            and sdd.get("lbl_wd_6", {}).get("value") == "Sun" and sdd.get("lbl_dd_6", {}).get("value") == "01"
+            and sdd.get("lbl_dd_6", {}).get("foreground") == 0xffda7353, q([sd.get("lbl_big"), sdd.get("lbl_tok_3")]))
 
     # 12b. compact phone line (iOS Shortcut "Claude Usage (phone)", docs/ios-usage-shortcut.md 4): partial update
     utc = lambda y, mo, d, hh, mi: calendar.timegm((y, mo, d, hh, mi, 0, 0, 0, 0))
@@ -745,7 +777,7 @@ def main(argv):
     rec = json.loads((final(ev, "STORE") or {}).get(KEY, "null") or "null")
     h.check("PC push after a compact update: compared with tts (not the phone ts) -> accepted, full payload back",
             rec["p"] == dict(PAYLOAD, ts=NOW - 60, src="push") and last_setdata(ev)["lbl_footer"].get("value")
-            == "updated 1m ago - fable-5.1", q(rec["p"].get("src")))
+            == "updated 1m ago", q(rec["p"].get("src")))
     rc, ev = h.run(cu, lifecycle + "deliver(%s);\n" % q(wire(dict(PAYLOAD, ts=PAYLOAD["ts"] - 1))),
                    store=stored(p2m), label="cpushold")
     h.check("PC push older than the kept token data (tts) -> still 'older ts', storage unchanged",
@@ -757,49 +789,44 @@ def main(argv):
 
     # rendering
     sd = screen(WANT_MIN, label="cpage")
-    h.check("main, compact only: 'WEEK 89%', big '--', 'no token data', 7 DAYS '--', resets 'Sun 16:59' at right",
-            sd["lbl_week"].get("value") == "WEEK 89%" and sd["lbl_big"].get("value") == "--"
-            and sd["lbl_caption"].get("value") == "no token data" and sd["lbl_t2_value"].get("value") == "--"
-            and sd["lbl_t1_value"].get("value") == "--" and sd["lbl_sess"].get("value") == "Sun 16:59"
-            and sd["bar_0"].get("hide") is True and sd["dot_live"].get("hide") is True,
-            q([sd.get("lbl_week"), sd.get("lbl_big"), sd.get("lbl_sess")]))
+    h.check("main, compact only: big '89' + '%', resets 'Sun 16:59'",
+            sd["lbl_big"].get("value") == "89" and sd["lbl_pct"].get("visible") is True
+            and sd["lbl_v1"].get("value") == "Sun 16:59", q([sd.get("lbl_big"), sd.get("lbl_v1")]))
     h.check("main, compact only: footer 'phone just now' (no 'PC offline', no model)",
             sd["lbl_footer"].get("value") == "phone just now", q(sd.get("lbl_footer")))
     sd = screen(dict(WANT_MIN, week={"tok": 0, "pct": None, "resets_txt": None, "resets": None}, sess={"pct": None}),
                 label="cpageunk")
-    h.check("main, compact all '--': 'WEEK --', fill hidden, lbl_sess hidden, no crash",
-            sd["lbl_week"].get("value") == "WEEK --" and sd["fill_week"].get("hide") is True
-            and sd["lbl_sess"].get("hide") is True)
+    h.check("main, compact all '--': big '--', '%' hidden, resets '--', no crash",
+            sd["lbl_big"].get("value") == "--" and sd["lbl_pct"].get("hide") is True
+            and sd["lbl_v1"].get("value") == "--")
     sd = screen(dict(WANT_MIN, week={"tok": 0, "pct": 100, "psrc": "api"}), label="cpage100")
-    h.check("main, compact 100%: 'WEEK 100%' amber, full bar, no resets field -> lbl_sess hidden",
-            sd["lbl_week"].get("value") == "WEEK 100%" and sd["lbl_week"].get("foreground") == 0xffe0a040
-            and sd["fill_week"]["rect"]["width"] == 330 and sd["lbl_sess"].get("hide") is True)
+    h.check("main, compact 100%: lbl_big3 '100' amber, no resets field -> '--'",
+            sd["lbl_big3"].get("value") == "100" and sd["lbl_big3"].get("foreground") == 0xffe0a040
+            and sd["lbl_v1"].get("value") == "--")
     sd = screen(p2m, now=NOW + 300, label="cpagemerge")
-    h.check("main, compact merged over PC data: tokens 154M kept, 'WEEK 91%', '5h 12%', footer 'phone 5m ago - Sun 16:59'",
-            sd["lbl_big"].get("value") == "154M" and sd["lbl_week"].get("value") == "WEEK 91%"
-            and sd["lbl_sess"].get("value") == "5h 12%" and sd["lbl_footer"].get("value") == "phone 5m ago - Sun 16:59"
-            and sd["bar_3"].get("visible") is True and sd["lbl_big"].get("foreground") == 0xffffffff,
+    h.check("main, compact merged over PC data: big '91' amber, resets 'Sun 16:59', footer 'phone 5m ago'",
+            sd["lbl_big"].get("value") == "91" and sd["lbl_big"].get("foreground") == 0xffe0a040
+            and sd["lbl_v1"].get("value") == "Sun 16:59" and sd["lbl_footer"].get("value") == "phone 5m ago",
             q([sd.get("lbl_big"), sd.get("lbl_footer")]))
     sd = screen(dict(p2m, tts=NOW - 5 * 3600), label="cpagestale")
-    h.check("main, compact over 5 h old tokens: numbers dimmed, live dot off, footer still 'phone ..'",
-            sd["lbl_big"].get("foreground") == 0xff9a9a9a and sd["dot_live"].get("hide") is True
-            and sd["lbl_footer"].get("value").startswith("phone "), q(sd.get("lbl_footer")))
+    h.check("main, compact over 5 h old tokens: the fresh % is not dimmed, footer still 'phone ..'",
+            sd["lbl_big"].get("foreground") == 0xffe0a040 and sd["lbl_footer"].get("value").startswith("phone "),
+            q(sd.get("lbl_footer")))
     sd = screen(dict(p2m, day=DAY - 1), label="cpagenewday")
-    h.check("main, compact keeps the token day: new day -> big '--', 'no data today - last 154M'",
-            sd["lbl_big"].get("value") == "--" and sd["lbl_caption"].get("value") == "no data today - last 154M")
+    h.check("main, compact on a new day: the % still shows ('91')", sd["lbl_big"].get("value") == "91")
     rc, ev = h.run(cu, lifecycle + "PAGES['pages/days/days'].onLoad({});\nPAGES['pages/dayDetail/dayDetail'].onLoad({index: 6});\n",
                    store=stored(WANT_MIN), label="cdays")
     sdd = last_setdata(ev, "SETDATA_DAYS")
     sdt = last_setdata(ev, "SETDATA_DETAIL")
-    h.check("days page, compact only: 'no daily data', footer '7d -- - WEEK 89%'; day detail 'no daily data'",
-            sdd["lbl_empty"].get("value") == "no daily data" and sdd["lbl_week"].get("value") == "7d -- - WEEK 89%"
+    h.check("days page, compact only: 'no daily data', total '--'; day detail 'no daily data'",
+            sdd["lbl_empty"].get("value") == "no daily data" and sdd["lbl_total"].get("value") == "--"
             and sdd["row_0"].get("hide") is True and sdt["lbl_empty"].get("value") == "no daily data" and rc == 0,
-            q([sdd.get("lbl_week"), sdt.get("lbl_empty")]))
+            q([sdd.get("lbl_total"), sdt.get("lbl_empty")]))
     rc, ev = h.run(cu, lifecycle + "PAGES['pages/days/days'].onLoad({});\n", store=stored(p2m), label="cdays2")
     sdd = last_setdata(ev, "SETDATA_DAYS")
-    h.check("days page, compact merged: rows from the kept days, footer '7d 1.3B - WEEK 91%'",
-            sdd["lbl_tok_3"].get("value") == "558M" and sdd["lbl_week"].get("value") == "7d 1.3B - WEEK 91%",
-            q(sdd.get("lbl_week")))
+    h.check("days page, compact merged: rows from the kept days, total '1.3B'",
+            sdd["lbl_tok_3"].get("value") == "558M" and sdd["lbl_total"].get("value") == "1.3B",
+            q(sdd.get("lbl_total")))
     rc, ev = h.run(cu, "SVC.onCreate();\nnotify(%s);\nOUT('R', SVC.state.notifResult);\n" % q(CEV),
                    app=False, service=True, label="csvc")
     h.check("compact through the service + chat routing: usage 'ok', nothing in the chat thread",
@@ -807,8 +834,8 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle + "runTimeouts();\nnotify(%s);\n" % q(CEV), store=stored(PAYLOAD),
                    svc_mode="silent", label="clive")
     sd = last_setdata(ev)
-    h.check("compact via the page listener redraws: 'WEEK 89%' with 154M kept",
-            sd["lbl_week"].get("value") == "WEEK 89%" and sd["lbl_big"].get("value") == "154M")
+    h.check("compact via the page listener redraws: big '89', 'phone just now'",
+            sd["lbl_big"].get("value") == "89" and sd["lbl_footer"].get("value") == "phone just now")
 
     # 13. modules/usageFmt.js helpers (day formatting, pct, rows)
     rc, ev = h.run(cu, "var F = MODS['modules/usageFmt'];\n"
@@ -853,35 +880,31 @@ def main(argv):
     P2["week"].update({"pct": 42, "resets": NOW + 3 * 86400, "day0": 20261026})
     P2["sess"] = {"pct": 12}
     sd = screen(P2, label="pct")
-    h.check("main pct: 'WEEK 42%', fill 139/330 px, '5h 12%', tap area shown",
-            sd["lbl_week"].get("value") == "WEEK 42%" and sd["fill_week"].get("rect") == {"x": 40, "y": 302, "width": 139,
-                                                                                         "height": 14}
-            and sd["lbl_sess"].get("value") == "5h 12%" and sd["btn_week"].get("visible") is True
-            and sd["trk_week"].get("visible") is True, q([sd.get("lbl_week"), sd.get("fill_week"), sd.get("lbl_sess")]))
+    h.check("main pct: big '42' + '%', resets 'Wed 00:37' (week.resets, watch-local), tap area shown",
+            sd["lbl_big"].get("value") == "42" and sd["lbl_pct"].get("visible") is True
+            and sd["lbl_v1"].get("value") == "Wed 00:37" and sd["btn_week"].get("visible") is True
+            and sd["lbl_v2"].get("visible") is True and sd["img_go"].get("visible") is True,
+            q([sd.get("lbl_big"), sd.get("lbl_v1")]))
     sd = screen(PAYLOAD, label="nopct")
-    h.check("main no pct: 'WEEK --', fill hidden, session line hidden",
-            sd["lbl_week"].get("value") == "WEEK --" and sd["fill_week"].get("hide") is True
-            and sd["lbl_sess"].get("hide") is True)
+    h.check("main no pct: big '--', '%' hidden", sd["lbl_big"].get("value") == "--" and sd["lbl_pct"].get("hide") is True)
     p = json.loads(q(P2)); p["week"]["pct"] = 150; p["sess"]["pct"] = None
     sd = screen(p, label="pct150")
-    h.check("main pct 150 -> 'WEEK 100%' amber, full 330 px; sess.pct null hidden",
-            sd["lbl_week"].get("value") == "WEEK 100%" and sd["lbl_week"].get("foreground") == 0xffe0a040
-            and sd["fill_week"]["rect"]["width"] == 330 and sd["lbl_sess"].get("hide") is True)
+    h.check("main pct 150 -> '100' (lbl_big3) amber", sd["lbl_big3"].get("value") == "100"
+            and sd["lbl_big3"].get("foreground") == 0xffe0a040 and sd["lbl_big"].get("hide") is True)
     p = json.loads(q(P2)); p["week"]["pct"] = -4
     sd = screen(p, label="pctneg")
-    h.check("main pct -4 -> 'WEEK 0%', fill hidden", sd["lbl_week"].get("value") == "WEEK 0%"
-            and sd["fill_week"].get("hide") is True)
+    h.check("main pct -4 -> '0'", sd["lbl_big"].get("value") == "0" and sd["lbl_pct"].get("visible") is True)
     p = json.loads(q(P2)); p["week"]["pct"] = None
-    h.check("main pct null -> 'WEEK --'", screen(p, label="pctnull")["lbl_week"].get("value") == "WEEK --")
+    h.check("main pct null -> '--'", screen(p, label="pctnull")["lbl_big"].get("value") == "--")
     p = json.loads(q(P2)); p["week"]["pct"] = 83; p["week"]["psrc"] = "budget"
     rc, ev = h.run(cu, lifecycle + "PAGES['pages/days/days'].onLoad({});\n", store=stored(p), label="psrc")
-    h.check("week.psrc 'budget' -> main 'WEEK ~83%', days footer '7d 1.3B - WEEK ~83%'",
-            last_setdata(ev)["lbl_week"].get("value") == "WEEK ~83%"
-            and last_setdata(ev, "SETDATA_DAYS")["lbl_week"].get("value") == "7d 1.3B - WEEK ~83%")
+    h.check("week.psrc 'budget' -> main '~83' (lbl_big3), days total '1.3B'",
+            last_setdata(ev)["lbl_big3"].get("value") == "~83"
+            and last_setdata(ev, "SETDATA_DAYS")["lbl_total"].get("value") == "1.3B")
     rc, ev = h.run(cu, lifecycle, label="emptypct")
     sd = last_setdata(ev)
-    h.check("main empty: week row and tap area hidden",
-            all(sd.get(i, {}).get("hide") for i in ("lbl_week", "fill_week", "trk_week", "btn_week", "lbl_sess")))
+    h.check("main empty: ledger rows and tap area hidden",
+            all(sd.get(i, {}).get("hide") for i in ("lbl_k1", "lbl_v1", "lbl_k2", "lbl_v2", "img_go", "btn_week")))
     rc, ev = h.run(cu, lifecycle + "P.onWeekTap({type: 'tap', target: {id: 'btn_week'}});\n"
                    "P.onWeekTap({type: 'longpress', target: {id: 'btn_week'}});\n"
                    "P.onWeekTap({type: 'tap', target: {id: 'btn_week'}});\n", store=stored(P2), label="weektap")
@@ -896,18 +919,22 @@ def main(argv):
     DAYS_PG = "PAGES['pages/days/days']"
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({}); %s.onShow();\n" % (DAYS_PG, DAYS_PG), store=stored(P2), label="days")
     sd = last_setdata(ev, "SETDATA_DAYS")
-    labels = [sd.get("lbl_day_%d" % i, {}).get("value") for i in range(7)]
+    labels = [(sd.get("lbl_wd_%d" % i, {}).get("value") or "") + " " + (sd.get("lbl_dd_%d" % i, {}).get("value") or "")
+              for i in range(7)]
     toks = [sd.get("lbl_tok_%d" % i, {}).get("value") for i in range(7)]
     widths = [sd.get("bar_%d" % i, {}).get("rect", {}).get("width") for i in range(7)]
-    h.check("days: rows 'Mon 26'..'Sun 01 *' (oldest -> today)",
-            labels == ["Mon 26", "Tue 27", "Wed 28", "Thu 29", "Fri 30", "Sat 31", "Sun 01 *"], q(labels))
+    h.check("days: rows 'Mon 26'..'Sun 01' (oldest -> today)",
+            labels == ["Mon 26", "Tue 27", "Wed 28", "Thu 29", "Fri 30", "Sat 31", "Sun 01"], q(labels))
     h.check("days: tokens 0/0/500M/558M/14.5M/37.7M/154M",
             toks == ["0", "0", "500M", "558M", "14.5M", "37.7M", "154M"], q(toks))
-    h.check("days: bar widths = 96 * day / max (min 2)", widths == [2, 2, 86, 96, 2, 6, 27], q(widths))
-    h.check("days: bar_3 rect, today's label accent, footer, empty hidden",
-            sd["bar_3"]["rect"] == {"x": 156, "y": 84 + 52 * 3 + 19, "width": 96, "height": 10}
-            and sd["lbl_day_6"].get("foreground") == 0xffd97757 and sd["lbl_week"].get("value") == "7d 1.3B - WEEK 42%"
-            and sd["lbl_empty"].get("hide") is True and sd["row_0"].get("visible") is True, q(sd.get("lbl_week")))
+    h.check("days: bar widths snapped to 42 ticks (4 n - 2), zero days hidden",
+            widths == [None, None, 150, 166, 2, 10, 46] and sd["bar_0"].get("hide") is True, q(widths))
+    h.check("days: bar_3 rect, today's labels + tokens accent, total '1.3B', today dot, empty hidden",
+            sd["bar_3"]["rect"] == {"x": 125, "y": 170 + 45 * 3 - 10, "width": 166, "height": 20}
+            and sd["lbl_wd_6"].get("foreground") == 0xffda7353 and sd["lbl_tok_6"].get("foreground") == 0xffda7353
+            and sd["lbl_wd_0"].get("foreground") == 0xff8a8a8a and sd["lbl_total"].get("value") == "1.3B"
+            and sd["dot_today"].get("visible") is True
+            and sd["lbl_empty"].get("hide") is True and sd["row_0"].get("visible") is True, q(sd.get("lbl_total")))
     h.check("days: watches claude.usage.last (main + days onChange)",
             len([1 for t, v in ev if t == "ONCHANGE" and v == KEY]) == 2)
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\n%s.onRowTap({type: 'tap', target: {id: 'row_3'}});\n"
@@ -929,14 +956,14 @@ def main(argv):
     p = json.loads(q(P2)); del p["week"]["days"]
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\n" % DAYS_PG, store=stored(p), label="daysnone")
     sd = last_setdata(ev, "SETDATA_DAYS")
-    h.check("days: no week.days -> 'no daily data', rows + tap targets hidden, footer kept",
+    h.check("days: no week.days -> 'no daily data', rows + tap targets hidden, total kept",
             sd["lbl_empty"].get("value") == "no daily data" and sd["lbl_empty"].get("visible") is True
             and all(sd["row_%d" % i].get("hide") and sd["lbl_tok_%d" % i].get("hide") for i in range(7))
-            and sd["lbl_week"].get("value") == "7d 1.3B - WEEK 42%")
+            and sd["lbl_total"].get("value") == "1.3B")
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\n" % DAYS_PG, label="daysempty")
     sd = last_setdata(ev, "SETDATA_DAYS")
-    h.check("days: empty storage -> 'no data yet', footer hidden",
-            sd["lbl_empty"].get("value") == "no data yet" and sd["lbl_week"].get("hide") is True and rc == 0)
+    h.check("days: empty storage -> 'no data yet', total hidden",
+            sd["lbl_empty"].get("value") == "no data yet" and sd["lbl_total"].get("hide") is True and rc == 0)
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({});\nOUT('MARK', 1);\nsystemStorage.setItem(%s, %s);\n"
                    % (DAYS_PG, q(KEY), q(q({"rx": NOW, "p": dict(P2, ts=NOW - 5, week=dict(P2["week"],
                                                                                         days=[1, 2, 3, 4, 5, 6, 7000]))}))),
@@ -950,20 +977,20 @@ def main(argv):
     DET = "PAGES['pages/dayDetail/dayDetail']"
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 3}); %s.onShow();\n" % (DET, DET), store=stored(P2), label="det3")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    want = {"lbl_title": "THURSDAY", "lbl_big": "558M", "lbl_date": "2026-10-29", "lbl_share": "44% of the week",
-            "lbl_caption": "tokens"}
+    want = {"lbl_big": "558", "lbl_unit": "M", "lbl_date": "Thu 29", "lbl_share": "44% of week"}
     got = dict((k, sd.get(k, {}).get("value")) for k in want)
-    h.check("detail index 3: THURSDAY / 558M / 2026-10-29 / 44% of the week", got == want, q(got))
-    h.check("detail index 3: no Today badge, share bar 128/290 px",
-            sd["lbl_badge"].get("hide") is True and sd["badge_bg"].get("hide") is True
-            and sd["fill_share"].get("rect") == {"x": 60, "y": 384, "width": 128, "height": 12})
+    h.check("detail index 3: 558 / M / Thu 29 / 44% of week", got == want, q(got))
+    vis = [i for i in range(48) if sd.get("tkw_%d" % i, {}).get("visible")]
+    org = [i for i in range(48) if sd.get("tko_%d" % i, {}).get("visible")]
+    h.check("detail index 3: dial 21 of 48 ticks lit (20 white + tick 20 orange), unit right of the number",
+            vis == list(range(20)) and org == [20] and sd["dial_base"].get("visible") is True
+            and sd["lbl_unit"]["rect"]["x"] > 230, q([len(vis), org, sd["lbl_unit"].get("rect")]))
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 6});\n%s.onBackTap({type: 'tap'});\n%s.onPageTouch({swipe: "
                    "'right'});\n" % (DET, DET, DET), store=stored(P2), label="det6")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    h.check("detail index 6: SUNDAY, 'Today' badge, 154M, 12% of the week",
-            sd["lbl_title"].get("value") == "SUNDAY" and sd["lbl_badge"].get("value") == "Today"
-            and sd["badge_bg"].get("visible") is True and sd["lbl_big"].get("value") == "154M"
-            and sd["lbl_share"].get("value") == "12% of the week")
+    h.check("detail index 6: 'Today', 154 M, 12% of week",
+            sd["lbl_date"].get("value") == "Today" and sd["lbl_big"].get("value") == "154"
+            and sd["lbl_unit"].get("value") == "M" and sd["lbl_share"].get("value") == "12% of week")
     h.check("detail: back button + swipe right -> one navigateBack (leaving guard)",
             len([1 for t, _ in ev if t == "BACK"]) == 1)
     rc, ev = h.run(cu, lifecycle + "pm.navigateBack = function () { OUT('BACKFAIL', 1); throw new Error('x'); };\n"
@@ -978,25 +1005,26 @@ def main(argv):
             final(ev, "IDX") == [0, 2, 4, 1, 5, 6, 6, 6], q(final(ev, "IDX")))
     rc, ev = h.run(cu, lifecycle + "A.selDay = 2;\n%s.onLoad(undefined);\n" % DET, store=stored(P2), label="detsel")
     h.check("detail onLoad(undefined) falls back to app.getInstance().selDay",
-            last_setdata(ev, "SETDATA_DETAIL")["lbl_big"].get("value") == "500M")
+            last_setdata(ev, "SETDATA_DETAIL")["lbl_big"].get("value") == "500")
     p = json.loads(q(P2)); p["day"] = 20261031; del p["week"]["day0"]
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 6});\n" % DET, store=stored(p), label="detold")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    h.check("detail: last row is yesterday (payload day != watch day) -> no Today badge, date 2026-10-31",
-            sd["lbl_badge"].get("hide") is True and sd["lbl_date"].get("value") == "2026-10-31"
-            and sd["lbl_title"].get("value") == "SATURDAY")
+    h.check("detail: last row is yesterday (payload day != watch day) -> 'Sat 31', not 'Today'",
+            sd["lbl_date"].get("value") == "Sat 31")
     p = json.loads(q(P2)); del p["week"]["days"]
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 2});\n" % DET, store=stored(p), label="detnone")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    h.check("detail: no week.days -> 'no daily data', number hidden",
-            sd["lbl_empty"].get("value") == "no daily data" and sd["lbl_big"].get("hide") is True and rc == 0)
+    h.check("detail: no week.days -> 'no daily data', number + footer hidden, dial ticks off",
+            sd["lbl_empty"].get("value") == "no daily data" and sd["lbl_big"].get("hide") is True
+            and sd["lbl_share"].get("hide") is True and sd["tko_0"].get("hide") is True and rc == 0)
     p = json.loads(q(P2)); p["week"]["days"] = [0] * 7; del p["day"]; del p["week"]["day0"]
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 1});\n" % DET, store=stored(p), label="detzero")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    h.check("detail: zero week, no dates -> 'DAY -5', '0', '-- of the week', date + bar hidden",
-            sd["lbl_title"].get("value") == "DAY -5" and sd["lbl_big"].get("value") == "0"
-            and sd["lbl_share"].get("value") == "-- of the week" and sd["lbl_date"].get("hide") is True
-            and sd["fill_share"].get("hide") is True, q([sd.get("lbl_title"), sd.get("lbl_share")]))
+    h.check("detail: zero week, no dates -> 'Day -5', '0' (no unit), '-- of week', no ticks",
+            sd["lbl_date"].get("value") == "Day -5" and sd["lbl_big"].get("value") == "0"
+            and sd["lbl_unit"].get("hide") is True and sd["lbl_share"].get("value") == "-- of week"
+            and not any(sd.get("tkw_%d" % i, {}).get("visible") or sd.get("tko_%d" % i, {}).get("visible")
+                        for i in range(48)), q([sd.get("lbl_date"), sd.get("lbl_share")]))
 
     # 17. chat: modules/chatStore.js (thread store, routing), modules/btlink.js (BT off/on with a fake 'bluetooth'),
     #     pages/chat + pages/chatDetail, main CHAT entry
@@ -1267,47 +1295,67 @@ MODS.bluetooth = {
               {"t": NOW - 100, "who": "you", "text": "And of Spain?"},
               {"t": NOW - 90, "who": "claude", "text": "Madrid."}]
     chat_life = lifecycle + "P.onHide(); %s.onLoad({}); %s.onShow();\n" % (CH, CH)   # navigateTo hides main
-    rc, ev = h.run(cu, chat_life + "%s.onLineTap({type: 'tap', target: {id: 'tap_10'}});\n"
+    rc, ev = h.run(cu, chat_life + "%s.onLineTap({type: 'tap', target: {id: 'tap_7'}});\n"
                    "%s.onLineTap({type: 'tap', target: {id: 'tap_0'}});\n" % (CH, CH),
                    store={CK: q(thread)}, label="chatpage")
     sd = last_setdata(ev, "SETDATA_CHAT")
-    lines = [sd.get("ln_%d" % i, {}).get("value") if not sd.get("ln_%d" % i, {}).get("hide") else None
-             for i in range(11)]
+    def slots(sd):
+        out = []
+        for i in range(8):
+            if sd.get("div_%d" % i, {}).get("visible"):
+                out.append("--")
+            elif sd.get("tgy_%d" % i, {}).get("visible"):
+                out.append("Y:" + sd["tgy_%d" % i].get("value"))
+            elif sd.get("tgc_%d" % i, {}).get("visible") and sd.get("spk_%d" % i, {}).get("visible"):
+                out.append("C:" + sd["tgc_%d" % i].get("value"))
+            elif sd.get("ln_%d" % i, {}).get("visible"):
+                out.append(sd["ln_%d" % i].get("value"))
+            else:
+                out.append(None)
+        return out
+    lines = slots(sd)
     navs = [v for t, v in ev if t == "NAV"]
-    h.check("chat page: 11 lines = tags + wrapped text, newest at the bottom",
-            lines == ["YOU  00:32", "What is the capital of", "France?", "CLAUDE  00:32", "Paris is the capital of",
-                      "France. It is also its", "largest city.", "YOU  00:35", "And of Spain?", "CLAUDE  00:35",
+    h.check("chat page: 8 slots = divider / tag / wrapped text, newest at the bottom",
+            lines == ["France. It is also its", "largest city.", "--", "Y:You", "And of Spain?", "--", "C:Claude",
                       "Madrid."], q(lines))
-    h.check("chat page: tag colours (you blue, claude accent), empty hint hidden, link 'BT API unavailable'",
-            sd["ln_0"].get("foreground") == 0xff7fb2e5 and sd["ln_3"].get("foreground") == 0xffd97757
+    h.check("chat page: text colours (you light grey, claude warm white), scroll thumb, empty hint hidden, "
+            "link 'BT API unavailable' shown",
+            sd["ln_4"].get("foreground") == 0xffdcdad6 and sd["ln_7"].get("foreground") == 0xfff0ede8
+            and sd["scr_thumb"].get("visible") is True and sd["btn_up"].get("visible") is True
+            and sd["btn_dn"].get("hide") is True and sd["lbl_phase"].get("value") == "Tap to ask"
+            and sd["img_ring"].get("visible") is True and sd["img_ring_on"].get("hide") is True
             and sd["lbl_empty"].get("hide") is True and sd["lbl_link"].get("value") == "BT API unavailable"
-            and sd["ov_bg"].get("hide") is True)
+            and sd["lbl_link"].get("visible") is True and sd["ov_bg"].get("hide") is True)
     h.check("chat page: tap line -> navigateTo chatDetail {index}; double tap within 800 ms ignored",
             navs == [{"url": "pages/chatDetail/chatDetail", "value": {"index": 3}}], q(navs))
     many = [{"t": NOW - 1000 + 10 * i, "who": "you" if i % 2 == 0 else "claude", "text": "msg %d" % i}
             for i in range(10)]
     rc, ev = h.run(cu, chat_life + "OUT('M', 1);\n%s.onUpTap({type: 'tap'});\nOUT('M2', 1);\n%s.onUpTap({type: 'tap'});\n"
-                   "%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\nOUT('M3', 1);\n%s.onDnTap({type: 'tap'});\n"
+                   "%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n"
+                   "%s.onUpTap({type: 'tap'});\nOUT('M3', 1);\n%s.onDnTap({type: 'tap'});\n"
                    "OUT('OFF', %s.offset);\nsystemStorage.setItem(%s, %s);\nOUT('OFF2', %s.offset);\n"
-                   % (CH, CH, CH, CH, CH, CH, q(CK), q(q(many + [{"t": NOW, "who": "claude", "text": "new"}])), CH),
+                   % (CH, CH, CH, CH, CH, CH, CH, CH, q(CK), q(q(many + [{"t": NOW, "who": "claude", "text": "new"}])), CH),
                    store={CK: q(many)}, label="chatscroll")
     seg = lambda a, b: last_setdata([e for e in ev[[t for t, _ in ev].index(a):[t for t, _ in ev].index(b)]],
                                     "SETDATA_CHAT")
     s1 = last_setdata(ev[:[t for t, _ in ev].index("M")], "SETDATA_CHAT")
     s2 = seg("M", "M2")
     s3 = seg("M2", "M3")
-    h.check("chat scroll: bottom shows msg 9 last, '^' shown, 'v' hidden",
-            s1["ln_10"].get("value") == "msg 9" and s1["lbl_up"].get("visible") and s1["lbl_dn"].get("hide"))
-    h.check("chat scroll: up 5 lines -> 'v' shown; up past the top clamps (offset 9, first line 'YOU  00:20')",
-            s2["lbl_dn"].get("visible") is True and s3["ln_0"].get("value") == "YOU  00:20"
-            and s3["lbl_up"].get("hide") is True, q([s3.get("ln_0")]))
-    h.check("chat scroll: down 5 -> offset 4; a new message jumps back to the bottom (offset 0)",
-            final(ev, "OFF") == 4 and final(ev, "OFF2") == 0)
+    h.check("chat scroll: bottom shows msg 9 last, up shown, down hidden, thumb at the bottom",
+            s1["ln_7"].get("value") == "msg 9" and s1["btn_up"].get("visible") and s1["btn_dn"].get("hide")
+            and s1["scr_thumb"]["rect"]["y"] + s1["scr_thumb"]["rect"]["height"] == 46 + 240, q(s1.get("scr_thumb")))
+    h.check("chat scroll: up 4 lines -> down shown; up past the top clamps (offset 21, first slot 'You' of msg 0)",
+            s2["btn_dn"].get("visible") is True and s3["tgy_0"].get("value") == "You" and s3["ln_1"].get("value") == "msg 0"
+            and s3["btn_up"].get("hide") is True and s3["scr_thumb"]["rect"]["y"] == 46, q([s3.get("tgy_0"), s3.get("ln_1")]))
+    h.check("chat scroll: down 4 -> offset 17; a new message jumps back to the bottom (offset 0)",
+            final(ev, "OFF") == 17 and final(ev, "OFF2") == 0, q([final(ev, "OFF"), final(ev, "OFF2")]))
     rc, ev = h.run(cu, chat_life, label="chatempty")
     sd = last_setdata(ev, "SETDATA_CHAT")
-    h.check("chat page: empty thread -> 'No messages yet' / 'tap ASK and speak', lines hidden, ASK shown",
-            sd["lbl_empty"].get("value") == "No messages yet" and sd["lbl_empty2"].get("visible")
-            and sd["ln_0"].get("hide") is True and sd["lbl_ask"].get("value") == "ASK" and rc == 0)
+    h.check("chat page: empty thread -> 'No messages yet' / 'tap the mic and speak', lines hidden, mic shown",
+            sd["lbl_empty"].get("value") == "No messages yet" and sd["lbl_empty2"].get("value") == "tap the mic and speak"
+            and sd["ln_0"].get("hide") is True and sd["tgy_0"].get("hide") is True and sd["scr_thumb"].get("hide") is True
+            and sd["btn_ask"].get("visible") is True and sd["img_ring"].get("visible") is True
+            and sd["lbl_phase"].get("value") == "Tap to ask" and rc == 0)
     # ASK without the bluetooth module: message, nothing else
     rc, ev = h.run(cu, chat_life + "OUT('A', %s.onAskTap({type: 'tap'}));\n" % CH, label="chatasknone")
     sd = last_setdata(ev, "SETDATA_CHAT")
@@ -1333,6 +1381,7 @@ MODS.bluetooth = {
     h.check("chat ASK: 'cycling', state listening busy 1, close() called, overlay 'Reconnecting...'",
             final(ev, "A1") == "cycling" and st1.get("phase") == "listening" and st1.get("busy") == 1
             and s1["lbl_ov1"].get("value") == "Reconnecting..." and s1["lbl_phase"].get("value") == "reconnecting..."
+            and s1["img_ring_on"].get("visible") is True and s1["img_ring"].get("hide") is True
             and "close" in [v for t, v in ev[:tags.index("M1")] if t == "BT"], q([st1, s1.get("lbl_ov1")]))
     h.check("chat ASK: 2nd tap while the cycle runs -> 'busy' (no 2nd close)",
             final(ev, "A2") == "busy" and [v for t, v in ev if t == "BT"].count("close") == 1)
@@ -1353,11 +1402,12 @@ MODS.bluetooth = {
     s3 = last_setdata(ev[tags.index("M2"):tags.index("M3")], "SETDATA_CHAT")
     h.check("chat: 'You' notification closes the overlay, shows the question, 'Claude is thinking...'",
             s1["ov_bg"].get("visible") is True and s2["ov_bg"].get("hide") is True
-            and s2["ln_1"].get("value") == "What's the weather?" and s2["lbl_phase"].get("value") == "Claude is thinking...",
-            q([s2.get("ln_1"), s2.get("lbl_phase")]))
+            and s2["tgy_0"].get("value") == "You" and s2["ln_1"].get("value") == "What's the weather?"
+            and s2["lbl_phase"].get("value") == "Claude is thinking...", q([s2.get("ln_1"), s2.get("lbl_phase")]))
     h.check("chat: 'Claude' notification -> answer line, phase 'answered 00:36'",
-            s3["ln_3"].get("value") == "Sunny, 21 C." and s3["lbl_phase"].get("value") == "answered 00:36",
-            q([s3.get("ln_3"), s3.get("lbl_phase")]))
+            s3["tgc_3"].get("value") == "Claude" and s3["ln_4"].get("value") == "Sunny, 21 C."
+            and s3["lbl_phase"].get("value") == "answered 00:36",
+            q([s3.get("ln_4"), s3.get("lbl_phase")]))
     rc, ev = h.run(cu, chat_life + "%s.onAskTap({type: 'tap'});\nrunTimeouts();\nOUT('M', 1);\n"
                    "%s.onOverlayTap({type: 'tap'});\nOUT('ST', JSON.parse(STORE[%s]));\n%s.onBackTap({type: 'tap'});\n"
                    "%s.onPageTouch({swipe: 'right'});\n" % (CH, CH, q(SK), CH, CH), extra=FAKE_BT, label="chatclose")
@@ -1410,33 +1460,44 @@ MODS.bluetooth = {
     # main CHAT entry
     rc, ev = h.run(cu, lifecycle + "P.onChatTap({type: 'tap'});\n", label="mainchat")
     sd = last_setdata(ev)
-    h.check("main: CHAT pill shown even while waiting for PC; tap -> navigateTo pages/chat/chat",
-            sd.get("lbl_chat", {}).get("visible") is True and sd.get("btn_chat", {}).get("visible") is True
+    h.check("main: chat bubble shown even while waiting for PC; tap -> navigateTo pages/chat/chat",
+            sd.get("img_chat", {}).get("visible") is True and sd.get("btn_chat", {}).get("visible") is True
             and [v for t, v in ev if t == "NAV"] == [{"url": "pages/chat/chat"}])
     rc, ev = h.run(cu, lifecycle + "runTimeouts();\nnotify(%s);\nOUT('PR', P.notifResult);\nnotify(%s);\n"
                    "OUT('PR2', P.notifResult);\n" % (q(EV_YOU), q(EV_A)), svc_mode="silent", label="mainroute")
-    h.check("main page fallback listener: You -> 'chat you', usage gist -> 'ok' (199M rendered)",
+    h.check("main page fallback listener: You -> 'chat you', usage gist -> 'ok' (rendered: no week % -> '--', "
+            "'updated just now')",
             final(ev, "PR") == "chat you" and final(ev, "PR2") == "ok"
-            and last_setdata(ev).get("lbl_big", {}).get("value") == "199M")
+            and last_setdata(ev).get("lbl_big", {}).get("value") == "--"
+            and last_setdata(ev).get("lbl_footer", {}).get("value") == "updated just now",
+            q(last_setdata(ev).get("lbl_footer")))
 
     # pages/chatDetail
     CD = "PAGES['pages/chatDetail/chatDetail']"
     words = " ".join("word%02d" % i for i in range(60))
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 1});\nOUT('M', 1);\n%s.onDnTap({type: 'tap'});\nOUT('M2', 1);\n"
-                   "%s.onDnTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n"
-                   % (CD, CD, CD, CD, CD),
+                   "%s.onDnTap({type: 'tap'});\n%s.onDnTap({type: 'tap'});\nOUT('M3', 1);\n"
+                   "%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n%s.onUpTap({type: 'tap'});\n"
+                   % (CD, CD, CD, CD, CD, CD, CD),
                    store={CK: q([thread[0], {"t": NOW - 60, "who": "claude", "text": words}])}, label="chatd")
     tags = [t for t, _ in ev]
     s1 = last_setdata(ev[:tags.index("M")], "SETDATA_CHATD")
     s2 = last_setdata(ev[tags.index("M"):tags.index("M2")], "SETDATA_CHATD")
+    s2b = last_setdata(ev[tags.index("M2"):tags.index("M3")], "SETDATA_CHATD")
     s3 = last_setdata(ev, "SETDATA_CHATD")
-    h.check("chatDetail: title 'CLAUDE  00:36', 14 lines, 'lines 1-14 of 20', '^' hidden",
-            s1["lbl_title"].get("value") == "CLAUDE  00:36" and s1["ln_0"].get("value") == "word00 word01 word02"
-            and s1["lbl_pos"].get("value") == "lines 1-14 of 20" and s1["lbl_up"].get("hide") is True,
-            q([s1.get("lbl_title"), s1.get("ln_0"), s1.get("lbl_pos")]))
-    h.check("chatDetail: down -> lines 7-20 (clamped), 'v' hidden; up twice -> back to 1",
-            s2["lbl_pos"].get("value") == "lines 7-20 of 20" and s2["lbl_dn"].get("hide") is True
-            and s3["lbl_pos"].get("value") == "lines 1-14 of 20", q([s2.get("lbl_pos"), s3.get("lbl_pos")]))
+    h.check("chatDetail: header spark + 'Claude', time '00:36', 8 lines of 20, up hidden, thumb at the top",
+            s1["lbl_title"].get("value") == "Claude" and s1["img_spark"].get("visible") is True
+            and s1["lbl_you"].get("hide") is True and s1["lbl_time"].get("value") == "00:36"
+            and s1["ln_0"].get("value") == "word00 word01 word02" and s1["ln_7"].get("value") == "word21 word22 word23"
+            and s1["btn_up"].get("hide") is True and s1["btn_dn"].get("visible") is True
+            and s1["scr_thumb"]["rect"]["y"] == 125,
+            q([s1.get("lbl_title"), s1.get("ln_0"), s1.get("scr_thumb")]))
+    h.check("chatDetail: down 6 lines; down past the end clamps (line 13 first, down hidden); up -> back to the top",
+            s2["ln_0"].get("value") == "word18 word19 word20" and s2["btn_up"].get("visible") is True
+            and s2b["ln_0"].get("value") == "word36 word37 word38" and s2b["ln_7"].get("value") == "word57 word58 word59"
+            and s2b["btn_dn"].get("hide") is True
+            and s2b["scr_thumb"]["rect"]["y"] + s2b["scr_thumb"]["rect"]["height"] == 125 + 295
+            and s3["ln_0"].get("value") == "word00 word01 word02", q([s2.get("ln_0"), s2b.get("ln_0"), s3.get("ln_0")]))
     rc, ev = h.run(cu, "var D = %s;\nOUT('IDX', [D.pickIndex({index: 2}), D.pickIndex({value: {index: 1}}), "
                    "D.pickIndex('3'), D.pickIndex(0), D.pickIndex({}, {selMsg: 4}), D.pickIndex(null), "
                    "D.pickIndex('x', null)]);\n" % CD, label="chatdidx")
@@ -1445,7 +1506,7 @@ MODS.bluetooth = {
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 9});\n" % CD, store={CK: q(thread)}, label="chatdlast")
     sd = last_setdata(ev, "SETDATA_CHATD")
     h.check("chatDetail: out-of-range index -> newest message ('Madrid.'), no pos line",
-            sd["ln_0"].get("value") == "Madrid." and sd["ln_1"].get("hide") is True and sd["lbl_pos"].get("hide") is True)
+            sd["ln_0"].get("value") == "Madrid." and sd["ln_1"].get("hide") is True and sd["scr_thumb"].get("hide") is True)
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 0});\n" % CD, label="chatdnone")
     sd = last_setdata(ev, "SETDATA_CHATD")
     h.check("chatDetail: empty thread -> 'no message'", sd["lbl_empty"].get("value") == "no message" and rc == 0)

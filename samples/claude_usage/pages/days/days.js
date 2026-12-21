@@ -1,10 +1,13 @@
 // com.claude.usage pages/days/days.js -- the last 7 days, one tappable row each (oldest at the top, today last).
+// Look: round3 mockup v4_reserve/02_week ('Week' title + total, weekday/date, comb bar of 42 ticks, tokens).
 // ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
 // Opened from pages/main/main (tap on the weekly-limit row / bars: pm.navigateTo({url:'pages/days/days'})).
 // Renders from systemStorage 'claude.usage.last' ({rx, p}, same record as the main page) through
-// modules/usageFmt.weekRows(p): row i = {label 'Mon 26', text '558M', frac (bar), share, day}.  week.days absent or
-// invalid -> rows hidden and "no daily data".  Redraws on systemStorage.onChange of that key while loaded.
+// modules/usageFmt.weekRows(p): row i = {wd 'Mon', dd '26', label, text '558M', frac (bar), share, day}.  week.days
+// absent or invalid -> rows hidden and "no daily data".  Redraws on systemStorage.onChange of that key while loaded.
+// Bar: bar_i is a fill panel under a static tick mask (mask_i); its width is snapped to whole ticks, n = round(42 *
+// frac) (at least 1 when tok > 0) -> width 4 n - 2, hidden at n = 0.  lbl_total = week.tok ('--' for a phone partial).
 //
 // Taps: transparent buttons row_0..row_6 (bindtap onRowTap; e.target.id = 'row_<i>' [C Timer onTimeBtnClick uses
 // e.target.id]) -> pm.navigateTo({url:'pages/dayDetail/dayDetail', value:{index: i}}) (Calculator tipPress shape,
@@ -13,13 +16,12 @@
 // -> transitions.appOrPageEnterAnim(); pm.navigateBack() (non-first page pattern, docs/watch-app-api.md 3).
 (function () {
   var DETAIL_URL = 'pages/dayDetail/dayDetail';
-  var BAR_X = 156, BAR_MAXW = 96, BAR_H = 10, BAR_MINW = 2;
-  var Y0 = 84, PITCH = 52, RH = 48;
+  var BAR_X = 125, BAR_H = 20, TICKS = 42, TICK_PITCH = 4, TICK_W = 2;
+  var YC0 = 170, PITCH = 45;
   var NAV_GAP_MS = 800;                   // ignore a second row tap this soon after a navigation (double push) [I]
-  var C_PRIMARY = 0xffffffff;
-  var C_SECONDARY = 0xff9a9a9a;
-  var C_ACCENT = 0xffd97757;
-  var C_AMBER = 0xffe0a040;
+  var C_PRIMARY = 0xfff0ede8;
+  var C_SECONDARY = 0xff8a8a8a;
+  var C_ACCENT = 0xffda7353;
 
   var touch = null, transitions = null, F = null;
   try { touch = require('touch'); } catch (e) { touch = null; }
@@ -36,43 +38,42 @@
 
   // Pure: stored record -> {widgetId: props}.  Exported on the page for tests.
   function view(rec) {
-    var out = {}, rows = null, i, r, w, ok, pct, foot, p;
+    var out = {}, rows = null, i, r, n, ok, yc, wd, dd;
     if (F && rec) { try { rows = F.weekRows(rec.p); } catch (e) { rows = null; } }
     ok = !!rows;
-    out.lbl_title = { visible: true, value: 'LAST 7 DAYS' };
-    out.lbl_back = { visible: true };
+    out.img_spark = { visible: true };
+    out.img_title = { visible: true };
     out.btn_back = { visible: true };
     out.lbl_empty = ok ? { hide: true } : { visible: true, value: rec ? 'no daily data' : 'no data yet' };
+    out.dot_today = (ok && rows[6].last) ? { visible: true } : { hide: true };
     for (i = 0; i < 7; i++) {
       if (!ok) {
-        out['rowbg_' + i] = { hide: true };
-        out['lbl_day_' + i] = { hide: true };
+        out['lbl_wd_' + i] = { hide: true };
+        out['lbl_dd_' + i] = { hide: true };
+        out['trk_' + i] = { hide: true };
         out['bar_' + i] = { hide: true };
+        out['mask_' + i] = { hide: true };
         out['lbl_tok_' + i] = { hide: true };
         out['row_' + i] = { hide: true };
         continue;
       }
       r = rows[i];
-      w = r.tok > 0 ? Math.round(BAR_MAXW * r.frac) : 0;
-      if (w < BAR_MINW) { w = BAR_MINW; }
-      out['rowbg_' + i] = { visible: true };
-      out['lbl_day_' + i] = { visible: true, value: r.last ? r.label + ' *' : r.label,
-                              foreground: r.last ? C_ACCENT : C_SECONDARY };
-      // bar colour comes from the layout (bar_6 = accent): no setData prop for a panel's bg colour is known
-      out['bar_' + i] = { visible: true,
-                          rect: { x: BAR_X, y: Y0 + PITCH * i + Math.floor((RH - BAR_H) / 2), width: w, height: BAR_H } };
-      out['lbl_tok_' + i] = { visible: true, value: r.text, foreground: C_PRIMARY };
+      yc = YC0 + PITCH * i;
+      if (r.wd !== '') { wd = r.wd; dd = r.dd; } else { wd = r.label; dd = ''; }
+      out['lbl_wd_' + i] = { visible: true, value: wd, foreground: r.last ? C_ACCENT : C_SECONDARY };
+      out['lbl_dd_' + i] = { visible: true, value: dd, foreground: r.last ? C_ACCENT : C_PRIMARY };
+      n = r.tok > 0 ? Math.round(TICKS * r.frac) : 0;
+      if (r.tok > 0 && n < 1) { n = 1; }
+      out['trk_' + i] = { visible: true };
+      // fill colour comes from the layout (bar_6 = accent): no setData prop for a panel's bg colour is known
+      out['bar_' + i] = n > 0 ? { visible: true, rect: { x: BAR_X, y: yc - BAR_H / 2, width: TICK_PITCH * n - (TICK_PITCH - TICK_W),
+                                                       height: BAR_H } } : { hide: true };
+      out['mask_' + i] = { visible: true };
+      out['lbl_tok_' + i] = { visible: true, value: r.text, foreground: r.last ? C_ACCENT : C_PRIMARY };
       out['row_' + i] = { visible: true };
     }
-    foot = '';
-    if (rec) {
-      p = rec.p;
-      pct = F ? F.clampPct(p.week.pct) : null;
-      foot = '7d ' + ((F && p.partial !== 1) ? F.human(p.week.tok) : '--') + ' - WEEK ' +
-             (pct === null ? '--' : (p.week.psrc === 'budget' ? '~' : '') + pct + '%');
-    }
-    out.lbl_week = rec ? { visible: true, value: foot, foreground: (pct !== null && pct >= 90) ? C_AMBER : C_SECONDARY }
-                       : { hide: true };
+    out.lbl_total = rec ? { visible: true, value: (F && rec.p.partial !== 1) ? F.human(rec.p.week.tok) : '--' }
+                        : { hide: true };
     return out;
   }
 

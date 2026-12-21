@@ -1,19 +1,21 @@
-// com.claude.usage pages/chatDetail/chatDetail.js -- one chat message in full, paged 14 lines at a time.
+// com.claude.usage pages/chatDetail/chatDetail.js -- one chat message in full, 8 lines at a time.
+// Look: round3 mockup v5_phase/05_message (white Claude spark + 'Claude' + time; no icon after the name).
 // ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
 // Opened from pages/chat/chat (tap on a thread line): pm.navigateTo({url:'pages/chatDetail/chatDetail',
 // value:{index: i}}); i = index into systemStorage 'claude.chat' (modules/chatStore.load()).  pickIndex reads
 // o.index, o.value.index, a bare number / numeric string, then app.getInstance().selMsg, else the newest message.
-// Text = chatStore.wrap(text, WRAP) on ln_0..ln_13; btn_up / btn_dn or a vertical swipe move STEP lines; lbl_pos
-// 'lines 1-14 of 23' when it does not fit.  Back: btn_back or swipe right -> pm.navigateBack().
+// Header: img_spark + lbl_title 'Claude' (Claude messages) or lbl_you 'You', lbl_time 'HH:MM'.  Text =
+// chatStore.wrap(text, WRAP) on ln_0..ln_7; btn_up / btn_dn or a vertical swipe move STEP lines; scr_thumb (white
+// thumb on the right edge) shows the position when the text does not fit.  Back: btn_back or swipe right ->
+// pm.navigateBack().
 (function () {
-  var N_LINES = 14;
-  var WRAP = 26;
-  var STEP = 12;
-  var C_YOU = 0xffc8c8c8;
-  var C_CLAUDE = 0xffffffff;
-  var C_YOU_TAG = 0xff7fb2e5;
-  var C_CLAUDE_TAG = 0xffd97757;
+  var N_LINES = 8;
+  var WRAP = 24;                          // chars per 330 px line at 25 px Gilroy (p95 width 295 px)
+  var STEP = 6;
+  var THUMB_X = 377, THUMB_Y = 125, THUMB_H = 295, THUMB_W = 5, THUMB_MIN = 24;
+  var C_YOU = 0xffdcdad6;
+  var C_CLAUDE = 0xfff0ede8;
 
   var touch = null, transitions = null, C = null;
   try { touch = require('touch'); } catch (e) { touch = null; }
@@ -51,18 +53,21 @@
 
   // Pure: thread + index + first line -> {bag, top}.  Exported for tests.
   function view(msgs, idx, top) {
-    var out = {}, m = null, lines = [], i, n, maxTop, t;
+    var out = {}, m = null, lines = [], i, n, maxTop, t, th, claude;
     if (msgs instanceof Array && msgs.length) {
       if (!isInt(idx) || idx < 0 || idx >= msgs.length) { idx = msgs.length - 1; }
       m = msgs[idx];
     }
-    out.lbl_back = { visible: true };
     out.btn_back = { visible: true };
+    out.div_top = { visible: true };
     if (!m || !C) {
-      out.lbl_title = { visible: true, value: 'CHAT', foreground: C_CLAUDE_TAG };
+      out.img_spark = { visible: true };
+      out.lbl_title = { visible: true, value: 'Claude' };
+      out.lbl_you = hide();
+      out.lbl_time = hide();
       out.lbl_empty = { visible: true, value: 'no message' };
       for (i = 0; i < N_LINES; i++) { out['ln_' + i] = hide(); }
-      out.lbl_up = hide(); out.btn_up = hide(); out.lbl_dn = hide(); out.btn_dn = hide(); out.lbl_pos = hide();
+      out.btn_up = hide(); out.btn_dn = hide(); out.scr_thumb = hide();
       return { bag: out, top: 0 };
     }
     lines = C.wrap(m.text, WRAP);
@@ -71,19 +76,25 @@
     t = isInt(top) ? top : 0;
     if (t > maxTop) { t = maxTop; }
     if (t < 0) { t = 0; }
+    claude = m.who !== 'you';
     out.lbl_empty = hide();
-    out.lbl_title = { visible: true, value: (m.who === 'you' ? 'YOU' : 'CLAUDE') + (C.hhmm(m.t) ? '  ' + C.hhmm(m.t) : ''),
-                      foreground: m.who === 'you' ? C_YOU_TAG : C_CLAUDE_TAG };
+    out.img_spark = claude ? { visible: true } : hide();
+    out.lbl_title = claude ? { visible: true, value: 'Claude' } : hide();
+    out.lbl_you = claude ? hide() : { visible: true, value: 'You' };
+    out.lbl_time = C.hhmm(m.t) ? { visible: true, value: C.hhmm(m.t) } : hide();
     for (i = 0; i < N_LINES; i++) {
-      out['ln_' + i] = (t + i < n) ? { visible: true, value: lines[t + i], foreground: m.who === 'you' ? C_YOU : C_CLAUDE }
+      out['ln_' + i] = (t + i < n) ? { visible: true, value: lines[t + i], foreground: claude ? C_CLAUDE : C_YOU }
                                    : hide();
     }
-    out.lbl_up = t > 0 ? { visible: true } : hide();
     out.btn_up = t > 0 ? { visible: true } : hide();
-    out.lbl_dn = t < maxTop ? { visible: true } : hide();
     out.btn_dn = t < maxTop ? { visible: true } : hide();
-    out.lbl_pos = n > N_LINES ? { visible: true, value: 'lines ' + (t + 1) + '-' + Math.min(t + N_LINES, n) + ' of ' + n }
-                              : hide();
+    if (n > N_LINES) {
+      th = Math.max(THUMB_MIN, Math.round(THUMB_H * N_LINES / n));
+      out.scr_thumb = { visible: true, rect: { x: THUMB_X, y: THUMB_Y + Math.round((THUMB_H - th) * t / maxTop),
+                                               width: THUMB_W, height: th } };
+    } else {
+      out.scr_thumb = hide();
+    }
     return { bag: out, top: t };
   }
 

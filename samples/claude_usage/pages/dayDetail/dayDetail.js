@@ -1,18 +1,23 @@
-// com.claude.usage pages/dayDetail/dayDetail.js -- one of the last 7 days: big token number, date, share of the week.
+// com.claude.usage pages/dayDetail/dayDetail.js -- one of the last 7 days: big token number on a starburst dial.
 // ES5.1 only (JerryScript snapshot v17): var/function, no let/const/arrow/class/template strings.
 //
 // Opened from pages/days/days with pm.navigateTo({url:'pages/dayDetail/dayDetail', value:{index: i}}).
 // onLoad(o): the index is read from o.index (Calculator tip reads `value` fields straight off its onLoad arg
 // [C trace GET arg0.res; I that `value` is what arrives]), then o.value.index, then o itself when it is a number /
 // numeric string (Timer timing gets value = e.target.id [?]), then app.getInstance().selDay (set by the days page),
-// else 6 (today).  Renders from systemStorage 'claude.usage.last' via modules/usageFmt.weekRows(p)[index]:
-//   lbl_title 'SUNDAY' / 'DAY -3', Today badge (last row only; hidden when its date is known and differs from the
-//   watch date), lbl_big human(tok), lbl_date '2026-11-01', lbl_share '12% of the week' + fill_share bar.
+// else 6 (today).  Renders from systemStorage 'claude.usage.last' via modules/usageFmt.weekRows(p)[index].
+// Look: round3 mockup g4_starburst/03_day.  dial_base = 48 dim ticks; the day's share of the week lights
+// k = round(48 * share / 100) of them clockwise from 12 o'clock: tkw_0..tkw_(k-2) white, tko_(k-1) orange (static
+// images, only visible/hide change).  lbl_big = the number part of human(tok) ('558', Gilroy-Bold, centred at x 200),
+// lbl_unit = its suffix ('M' / 'B' / 'k', orange superscript; its x follows the number's width, estimated from the
+// font's advance widths).  Footer: lbl_date 'Wed 28' (or 'Today'), grey dot, lbl_share '39% of week'.
 // No daily data -> "no daily data".  Back: btn_back / btn_back2 (bindtap onBackTap) or swipe right -> navigateBack.
 (function () {
-  var NAMES = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
-  var SH_X = 60, SH_Y = 384, SH_W = 290, SH_H = 12;
-  var DATA_IDS = ['badge_bg', 'lbl_badge', 'lbl_big', 'lbl_caption', 'lbl_date', 'lbl_share', 'trk_share', 'fill_share'];
+  var N_TICKS = 48;
+  var BIG_CX = 200, BIG_SIZE = 54, UNIT_Y = 231, UNIT_W = 40, UNIT_H = 22, UNIT_GAP = 5;
+  // Gilroy advance widths per 100 px (Gilroy-Medium.ttf of the watch; Bold is ~4 % wider)
+  var ADV = { '0': 63, '1': 36, '2': 53, '3': 54, '4': 58, '5': 54, '6': 54, '7': 49, '8': 56, '9': 54, '.': 24, '-': 52 };
+  var DATA_IDS = ['lbl_big', 'lbl_unit', 'lbl_date', 'img_sep', 'lbl_share'];
 
   var touch = null, transitions = null, F = null;
   try { touch = require('touch'); } catch (e) { touch = null; }
@@ -35,37 +40,49 @@
     return i < 0 ? 6 : i;
   }
 
+  // '558M' -> ['558', 'M'], '742' -> ['742', '']
+  function splitUnit(t) {
+    var m = /^([0-9.\-]+)([kMB]?)$/.exec(String(t));
+    return m ? [m[1], m[2]] : [String(t), ''];
+  }
+
+  // estimated rendered width of the number at BIG_SIZE (Gilroy-Bold)
+  function numWidth(s) {
+    var w = 0, i, c;
+    for (i = 0; i < s.length; i++) { c = s.charAt(i); w += ADV.hasOwnProperty(c) ? ADV[c] : 56; }
+    return Math.round(w * BIG_SIZE / 100 * 1.04);
+  }
+
   // Pure: (stored record, index 0..6, watch ms) -> {widgetId: props}.  Exported on the page for tests.
   function view(rec, index, nowMs) {
-    var out = {}, rows = null, r, i, wd, today, isToday, fw, share;
+    var out = {}, rows = null, r, i, today, isToday, share, k, parts, x;
     if (F && rec) { try { rows = F.weekRows(rec.p); } catch (e) { rows = null; } }
-    out.lbl_back = { visible: true };
+    out.dial_base = { visible: true };
     out.btn_back = { visible: true };
     out.btn_back2 = { visible: true };
-    out.lbl_hint = { visible: true, value: '< back' };
+    share = null;
+    if (rows) { r = rows[index]; share = r.share; }
+    k = share === null ? 0 : Math.round(N_TICKS * share / 100);
+    for (i = 0; i < N_TICKS; i++) {
+      out['tkw_' + i] = i < k - 1 ? { visible: true } : { hide: true };
+      out['tko_' + i] = i === k - 1 ? { visible: true } : { hide: true };
+    }
     if (!rows) {
       for (i = 0; i < DATA_IDS.length; i++) { out[DATA_IDS[i]] = { hide: true }; }
-      out.lbl_title = { visible: true, value: 'DAY' };
       out.lbl_empty = { visible: true, value: rec ? 'no daily data' : 'no data yet' };
       return out;
     }
-    r = rows[index];
     out.lbl_empty = { hide: true };
-    wd = -1;
-    if (r.day !== null) { for (i = 0; i < 7; i++) { if (F.WD[i] === r.wd) { wd = i; } } }
-    out.lbl_title = { visible: true, value: wd >= 0 ? NAMES[wd] : (r.last ? 'TODAY' : 'DAY ' + (r.i - 6)) };
     today = F.localDay(nowMs);
     isToday = r.last && (r.day === null || today === null || r.day === today);
-    out.badge_bg = isToday ? { visible: true } : { hide: true };
-    out.lbl_badge = isToday ? { visible: true, value: 'Today' } : { hide: true };
-    out.lbl_big = { visible: true, value: r.text };
-    out.lbl_caption = { visible: true, value: r.tok === 1 ? 'token' : 'tokens' };
-    out.lbl_date = r.day !== null ? { visible: true, value: F.isoDate(r.day) } : { hide: true };
-    share = r.share;
-    out.lbl_share = { visible: true, value: (share === null ? '--' : share + '%') + ' of the week' };
-    out.trk_share = { visible: true };
-    fw = share === null ? 0 : Math.round(SH_W * share / 100);
-    out.fill_share = fw >= 2 ? { visible: true, rect: { x: SH_X, y: SH_Y, width: fw, height: SH_H } } : { hide: true };
+    parts = splitUnit(r.text);
+    out.lbl_big = { visible: true, value: parts[0] };
+    x = BIG_CX + Math.round(numWidth(parts[0]) / 2) + UNIT_GAP;
+    out.lbl_unit = parts[1] ? { visible: true, value: parts[1], rect: { x: x, y: UNIT_Y, width: UNIT_W, height: UNIT_H } }
+                            : { hide: true };
+    out.lbl_date = { visible: true, value: isToday ? 'Today' : (r.wd !== '' ? r.wd + ' ' + r.dd : 'Day ' + (r.i - 6)) };
+    out.img_sep = { visible: true };
+    out.lbl_share = { visible: true, value: (share === null ? '--' : share + '%') + ' of week' };
     return out;
   }
 
@@ -89,6 +106,7 @@
     lastView: null,
     view: view,
     pickIndex: pickIndex,
+    splitUnit: splitUnit,
     onLoad: function (o) {
       var inst = null;
       try { inst = app.getInstance(); } catch (e0) { inst = null; }

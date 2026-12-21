@@ -1,49 +1,993 @@
 {
-  "_doc": "Source of pages/days/days.pld (com.claude.usage). 7 rows oldest -> today at y = 84 + 52*i (h 48): rowbg_i #161616 panel, lbl_day_i 'Mon 26' (left), bar_i tiny proportional bar (x 156, max 96 px, today accent), lbl_tok_i '558M' (right). lbl_week '7d 1.3B - WEEK 42%' footer, lbl_empty 'no daily data'. Tap targets are transparent buttons drawn last (topmost): btn_back (bindtap onBackTap, over the '<' at top-left) and row_0..row_6 (bindtap onRowTap; e.target.id tells the row) -> pages/dayDetail/dayDetail. Swipe right = back (bindtouch onPageTouch).",
-  "type": "page",
-  "id": "days",
-  "attrs": {"bindtouch": "onPageTouch"},
-  "props": {"bg": "#ff000000", "rect": [0, 0, 410, 502]},
-  "children": [
-    {"type": "label", "id": "lbl_title", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [80, 34, 250, 32], "text": "LAST 7 DAYS"}},
-    {"type": "label", "id": "lbl_back", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 32, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [34, 30, 56, 40], "text": "<"}},
-    {"type": "panel", "id": "rowbg_0", "props": {"bg": "#ff161616", "rect": [30, 84, 350, 48]}},
-    {"type": "panel", "id": "rowbg_1", "props": {"bg": "#ff161616", "rect": [30, 136, 350, 48]}},
-    {"type": "panel", "id": "rowbg_2", "props": {"bg": "#ff161616", "rect": [30, 188, 350, 48]}},
-    {"type": "panel", "id": "rowbg_3", "props": {"bg": "#ff161616", "rect": [30, 240, 350, 48]}},
-    {"type": "panel", "id": "rowbg_4", "props": {"bg": "#ff161616", "rect": [30, 292, 350, 48]}},
-    {"type": "panel", "id": "rowbg_5", "props": {"bg": "#ff161616", "rect": [30, 344, 350, 48]}},
-    {"type": "panel", "id": "rowbg_6", "props": {"bg": "#ff161616", "rect": [30, 396, 350, 48]}},
-    {"type": "label", "id": "lbl_day_0", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [42, 84, 110, 48], "text": ""}},
-    {"type": "panel", "id": "bar_0", "props": {"bg": "#ff3a3a3a", "rect": [156, 103, 2, 10]}},
-    {"type": "label", "id": "lbl_tok_0", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "right", "rect": [262, 84, 108, 48], "text": ""}},
-    {"type": "label", "id": "lbl_day_1", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [42, 136, 110, 48], "text": ""}},
-    {"type": "panel", "id": "bar_1", "props": {"bg": "#ff3a3a3a", "rect": [156, 155, 2, 10]}},
-    {"type": "label", "id": "lbl_tok_1", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "right", "rect": [262, 136, 108, 48], "text": ""}},
-    {"type": "label", "id": "lbl_day_2", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [42, 188, 110, 48], "text": ""}},
-    {"type": "panel", "id": "bar_2", "props": {"bg": "#ff3a3a3a", "rect": [156, 207, 2, 10]}},
-    {"type": "label", "id": "lbl_tok_2", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "right", "rect": [262, 188, 108, 48], "text": ""}},
-    {"type": "label", "id": "lbl_day_3", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [42, 240, 110, 48], "text": ""}},
-    {"type": "panel", "id": "bar_3", "props": {"bg": "#ff3a3a3a", "rect": [156, 259, 2, 10]}},
-    {"type": "label", "id": "lbl_tok_3", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "right", "rect": [262, 240, 108, 48], "text": ""}},
-    {"type": "label", "id": "lbl_day_4", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [42, 292, 110, 48], "text": ""}},
-    {"type": "panel", "id": "bar_4", "props": {"bg": "#ff3a3a3a", "rect": [156, 311, 2, 10]}},
-    {"type": "label", "id": "lbl_tok_4", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "right", "rect": [262, 292, 108, 48], "text": ""}},
-    {"type": "label", "id": "lbl_day_5", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [42, 344, 110, 48], "text": ""}},
-    {"type": "panel", "id": "bar_5", "props": {"bg": "#ff3a3a3a", "rect": [156, 363, 2, 10]}},
-    {"type": "label", "id": "lbl_tok_5", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "right", "rect": [262, 344, 108, 48], "text": ""}},
-    {"type": "label", "id": "lbl_day_6", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [42, 396, 110, 48], "text": ""}},
-    {"type": "panel", "id": "bar_6", "props": {"bg": "#ffd97757", "rect": [156, 415, 2, 10]}},
-    {"type": "label", "id": "lbl_tok_6", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "right", "rect": [262, 396, 108, 48], "text": ""}},
-    {"type": "label", "id": "lbl_week", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [40, 450, 330, 26], "text": ""}},
-    {"type": "label", "id": "lbl_empty", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [24, 220, 362, 36], "text": "no daily data"}},
-    {"type": "button", "id": "btn_back", "attrs": {"bindtap": "onBackTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [20, 20, 110, 56], "text": "", "p10": 100}},
-    {"type": "button", "id": "row_0", "attrs": {"bindtap": "onRowTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [30, 84, 350, 48], "text": "", "p10": 100}},
-    {"type": "button", "id": "row_1", "attrs": {"bindtap": "onRowTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [30, 136, 350, 48], "text": "", "p10": 100}},
-    {"type": "button", "id": "row_2", "attrs": {"bindtap": "onRowTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [30, 188, 350, 48], "text": "", "p10": 100}},
-    {"type": "button", "id": "row_3", "attrs": {"bindtap": "onRowTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [30, 240, 350, 48], "text": "", "p10": 100}},
-    {"type": "button", "id": "row_4", "attrs": {"bindtap": "onRowTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [30, 292, 350, 48], "text": "", "p10": 100}},
-    {"type": "button", "id": "row_5", "attrs": {"bindtap": "onRowTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [30, 344, 350, 48], "text": "", "p10": 100}},
-    {"type": "button", "id": "row_6", "attrs": {"bindtap": "onRowTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [30, 396, 350, 48], "text": "", "p10": 100}}
+ "_doc": "Source of pages/days/days.pld (com.claude.usage). Week = the V4 'reserve' mockup (round3 v4_reserve/02_week.png): orange Claude spark + 'Week' (serif, pre-rendered images/ui_week_title.png: the watch has no serif) + lbl_total '1.4B' (week.tok, grey). 7 rows oldest -> today, centre y = 170 + 45 i: lbl_wd_i 'Mon' (grey) + lbl_dd_i '26' (white; both orange for today, plus the orange dot_today), a tick bar = trk_i (#2e2e2e panel 166x20 at x 125) under bar_i (fill panel, white / orange on row 6, width = 4 n - 2 for n of 42 ticks, set at runtime) under mask_i (images/ui_wkmask.png: black with 42 transparent 2 px slots, pitch 4), and lbl_tok_i '558M' right-aligned to x 362 (orange for today). lbl_empty 'no daily data'. Tap targets are transparent buttons drawn last: btn_back (bindtap onBackTap, top-left) and row_0..row_6 (bindtap onRowTap; e.target.id tells the row) -> pages/dayDetail/dayDetail. Swipe right = back (bindtouch onPageTouch).",
+ "type": "page",
+ "id": "days",
+ "attrs": {
+  "bindtouch": "onPageTouch"
+ },
+ "props": {
+  "bg": "#ff000000",
+  "rect": [
+   0,
+   0,
+   410,
+   502
   ]
+ },
+ "children": [
+  {
+   "type": "imagebox",
+   "id": "img_spark",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     195,
+     51,
+     26,
+     26
+    ],
+    "image": "images/spark_o26.png"
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "img_title",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     163,
+     93,
+     91,
+     31
+    ],
+    "image": "images/ui_week_title.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_total",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff7c7c7c",
+    "font": {
+     "size": 15,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     260,
+     107,
+     100,
+     16
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "dot_today",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     38,
+     437,
+     7,
+     7
+    ],
+    "image": "images/ui_dot_o.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_wd_0",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff8a8a8a",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     48,
+     156,
+     44,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_dd_0",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     95,
+     156,
+     34,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "trk_0",
+   "props": {
+    "bg": "#ff2e2e2e",
+    "rect": [
+     125,
+     160,
+     166,
+     20
+    ]
+   }
+  },
+  {
+   "type": "panel",
+   "id": "bar_0",
+   "props": {
+    "bg": "#ffececea",
+    "rect": [
+     125,
+     160,
+     2,
+     20
+    ]
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "mask_0",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     125,
+     160,
+     166,
+     20
+    ],
+    "image": "images/ui_wkmask.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_tok_0",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 20,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     292,
+     156,
+     70,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_wd_1",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff8a8a8a",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     48,
+     201,
+     44,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_dd_1",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     95,
+     201,
+     34,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "trk_1",
+   "props": {
+    "bg": "#ff2e2e2e",
+    "rect": [
+     125,
+     205,
+     166,
+     20
+    ]
+   }
+  },
+  {
+   "type": "panel",
+   "id": "bar_1",
+   "props": {
+    "bg": "#ffececea",
+    "rect": [
+     125,
+     205,
+     2,
+     20
+    ]
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "mask_1",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     125,
+     205,
+     166,
+     20
+    ],
+    "image": "images/ui_wkmask.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_tok_1",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 20,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     292,
+     201,
+     70,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_wd_2",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff8a8a8a",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     48,
+     246,
+     44,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_dd_2",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     95,
+     246,
+     34,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "trk_2",
+   "props": {
+    "bg": "#ff2e2e2e",
+    "rect": [
+     125,
+     250,
+     166,
+     20
+    ]
+   }
+  },
+  {
+   "type": "panel",
+   "id": "bar_2",
+   "props": {
+    "bg": "#ffececea",
+    "rect": [
+     125,
+     250,
+     2,
+     20
+    ]
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "mask_2",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     125,
+     250,
+     166,
+     20
+    ],
+    "image": "images/ui_wkmask.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_tok_2",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 20,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     292,
+     246,
+     70,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_wd_3",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff8a8a8a",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     48,
+     291,
+     44,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_dd_3",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     95,
+     291,
+     34,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "trk_3",
+   "props": {
+    "bg": "#ff2e2e2e",
+    "rect": [
+     125,
+     295,
+     166,
+     20
+    ]
+   }
+  },
+  {
+   "type": "panel",
+   "id": "bar_3",
+   "props": {
+    "bg": "#ffececea",
+    "rect": [
+     125,
+     295,
+     2,
+     20
+    ]
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "mask_3",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     125,
+     295,
+     166,
+     20
+    ],
+    "image": "images/ui_wkmask.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_tok_3",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 20,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     292,
+     291,
+     70,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_wd_4",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff8a8a8a",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     48,
+     336,
+     44,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_dd_4",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     95,
+     336,
+     34,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "trk_4",
+   "props": {
+    "bg": "#ff2e2e2e",
+    "rect": [
+     125,
+     340,
+     166,
+     20
+    ]
+   }
+  },
+  {
+   "type": "panel",
+   "id": "bar_4",
+   "props": {
+    "bg": "#ffececea",
+    "rect": [
+     125,
+     340,
+     2,
+     20
+    ]
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "mask_4",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     125,
+     340,
+     166,
+     20
+    ],
+    "image": "images/ui_wkmask.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_tok_4",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 20,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     292,
+     336,
+     70,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_wd_5",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff8a8a8a",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     48,
+     381,
+     44,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_dd_5",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     95,
+     381,
+     34,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "trk_5",
+   "props": {
+    "bg": "#ff2e2e2e",
+    "rect": [
+     125,
+     385,
+     166,
+     20
+    ]
+   }
+  },
+  {
+   "type": "panel",
+   "id": "bar_5",
+   "props": {
+    "bg": "#ffececea",
+    "rect": [
+     125,
+     385,
+     2,
+     20
+    ]
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "mask_5",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     125,
+     385,
+     166,
+     20
+    ],
+    "image": "images/ui_wkmask.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_tok_5",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 20,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     292,
+     381,
+     70,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_wd_6",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff8a8a8a",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     48,
+     426,
+     44,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_dd_6",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 19,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     95,
+     426,
+     34,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "trk_6",
+   "props": {
+    "bg": "#ff2e2e2e",
+    "rect": [
+     125,
+     430,
+     166,
+     20
+    ]
+   }
+  },
+  {
+   "type": "panel",
+   "id": "bar_6",
+   "props": {
+    "bg": "#ffda7353",
+    "rect": [
+     125,
+     430,
+     2,
+     20
+    ]
+   }
+  },
+  {
+   "type": "imagebox",
+   "id": "mask_6",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     125,
+     430,
+     166,
+     20
+    ],
+    "image": "images/ui_wkmask.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_tok_6",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 20,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     292,
+     426,
+     70,
+     28
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_empty",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff9a9a9a",
+    "font": {
+     "size": 26,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     24,
+     250,
+     362,
+     36
+    ],
+    "text": "no daily data"
+   }
+  },
+  {
+   "type": "button",
+   "id": "btn_back",
+   "attrs": {
+    "bindtap": "onBackTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     20,
+     16,
+     110,
+     56
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "row_0",
+   "attrs": {
+    "bindtap": "onRowTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     30,
+     148,
+     350,
+     44
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "row_1",
+   "attrs": {
+    "bindtap": "onRowTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     30,
+     193,
+     350,
+     44
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "row_2",
+   "attrs": {
+    "bindtap": "onRowTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     30,
+     238,
+     350,
+     44
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "row_3",
+   "attrs": {
+    "bindtap": "onRowTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     30,
+     283,
+     350,
+     44
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "row_4",
+   "attrs": {
+    "bindtap": "onRowTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     30,
+     328,
+     350,
+     44
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "row_5",
+   "attrs": {
+    "bindtap": "onRowTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     30,
+     373,
+     350,
+     44
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "row_6",
+   "attrs": {
+    "bindtap": "onRowTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     30,
+     418,
+     350,
+     44
+    ],
+    "text": "",
+    "p10": 100
+   }
+  }
+ ]
 }

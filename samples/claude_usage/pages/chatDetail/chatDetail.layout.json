@@ -1,32 +1,371 @@
 {
-  "_doc": "Source of pages/chatDetail/chatDetail.pld (com.claude.usage). One chat message in full: lbl_title 'CLAUDE  09:42' / 'YOU  09:41' (accent), 14 single-line labels ln_0..ln_13 (x 30, y 80 + 26 i, 312x26, 22 px, left) with the text word-wrapped to 26 chars, paged by btn_up / btn_dn (right column, lbl_up '^' / lbl_dn 'v') or swipe down/up (12 lines per step); lbl_pos 'lines 1-14 of 23'. Back: btn_back (bindtap onBackTap, over '<') or swipe right (bindtouch onPageTouch).",
-  "type": "page",
-  "id": "chatDetail",
-  "attrs": {"bindtouch": "onPageTouch"},
-  "props": {"bg": "#ff000000", "rect": [0, 0, 410, 502]},
-  "children": [
-    {"type": "label", "id": "lbl_title", "props": {"bg": "#00d4d0c8", "color": "#ffd97757", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [80, 30, 250, 30], "text": ""}},
-    {"type": "label", "id": "lbl_back", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 32, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [34, 26, 56, 40], "text": "<"}},
-    {"type": "label", "id": "ln_0", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 80, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_1", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 106, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_2", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 132, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_3", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 158, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_4", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 184, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_5", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 210, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_6", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 236, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_7", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 262, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_8", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 288, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_9", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 314, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_10", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 340, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_11", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 366, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_12", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 392, 312, 26], "text": ""}},
-    {"type": "label", "id": "ln_13", "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 22, "path": "/system/fonts/defaultFont"}, "align": "left", "rect": [30, 418, 312, 26], "text": ""}},
-    {"type": "label", "id": "lbl_up", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [350, 100, 44, 40], "text": "^"}},
-    {"type": "label", "id": "lbl_dn", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 28, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [350, 380, 44, 40], "text": "v"}},
-    {"type": "label", "id": "lbl_pos", "props": {"bg": "#00d4d0c8", "color": "#ff5a5a5a", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [40, 452, 330, 24], "text": ""}},
-    {"type": "label", "id": "lbl_empty", "props": {"bg": "#00d4d0c8", "color": "#ff9a9a9a", "font": {"size": 24, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [24, 220, 362, 32], "text": "no message"}},
-    {"type": "button", "id": "btn_up", "attrs": {"bindtap": "onUpTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [344, 76, 62, 182], "text": "", "p10": 100}},
-    {"type": "button", "id": "btn_dn", "attrs": {"bindtap": "onDnTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [344, 262, 62, 182], "text": "", "p10": 100}},
-    {"type": "button", "id": "btn_back", "attrs": {"bindtap": "onBackTap"}, "props": {"bg": "#00d4d0c8", "color": "#00d4d0c8", "font": {"size": 18, "path": "/system/fonts/defaultFont"}, "align": "center", "rect": [20, 16, 110, 56], "text": "", "p10": 100}}
+ "_doc": "Source of pages/chatDetail/chatDetail.pld (com.claude.usage). Message = the V5 'phase' mockup (round3 v5_phase/05_message.png) without the striped icon after the name: header img_spark (white Claude spark, Claude messages only) + lbl_title 'Claude' (Gilroy-Bold) or lbl_you 'You', lbl_time '09:42' (grey, right), div_top divider; 8 body lines ln_0..ln_7 (25 px, 35 px pitch, word-wrapped to 24 chars, blank line between paragraphs); scr_thumb = white scroll thumb on the right (height and y from the visible part, hidden when everything fits). btn_up / btn_dn (transparent, right edge) or a vertical swipe move STEP lines. Back: btn_back (header, transparent) or swipe right (bindtouch onPageTouch).",
+ "type": "page",
+ "id": "chatDetail",
+ "attrs": {
+  "bindtouch": "onPageTouch"
+ },
+ "props": {
+  "bg": "#ff000000",
+  "rect": [
+   0,
+   0,
+   410,
+   502
   ]
+ },
+ "children": [
+  {
+   "type": "imagebox",
+   "id": "img_spark",
+   "props": {
+    "bg": "#00d4d0c8",
+    "rect": [
+     38,
+     52,
+     30,
+     30
+    ],
+    "image": "images/spark_w30.png"
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_title",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/Gilroy-Bold.ttf"
+    },
+    "align": "left",
+    "rect": [
+     78,
+     52,
+     200,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_you",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/Gilroy-Bold.ttf"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     52,
+     200,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_time",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff828282",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "right",
+    "rect": [
+     250,
+     52,
+     117,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "div_top",
+   "props": {
+    "bg": "#ff222222",
+    "rect": [
+     40,
+     113,
+     330,
+     1
+    ]
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_0",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     147,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_1",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     182,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_2",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     217,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_3",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     252,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_4",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     287,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_5",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     322,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_6",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     357,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "label",
+   "id": "ln_7",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#fff0ede8",
+    "font": {
+     "size": 25,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "left",
+    "rect": [
+     38,
+     392,
+     330,
+     30
+    ],
+    "text": ""
+   }
+  },
+  {
+   "type": "panel",
+   "id": "scr_thumb",
+   "props": {
+    "bg": "#fff7f7f7",
+    "rect": [
+     377,
+     125,
+     5,
+     75
+    ]
+   }
+  },
+  {
+   "type": "label",
+   "id": "lbl_empty",
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#ff9a9a9a",
+    "font": {
+     "size": 24,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     24,
+     220,
+     362,
+     32
+    ],
+    "text": "no message"
+   }
+  },
+  {
+   "type": "button",
+   "id": "btn_up",
+   "attrs": {
+    "bindtap": "onUpTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     350,
+     120,
+     60,
+     160
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "btn_dn",
+   "attrs": {
+    "bindtap": "onDnTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     350,
+     282,
+     60,
+     160
+    ],
+    "text": "",
+    "p10": 100
+   }
+  },
+  {
+   "type": "button",
+   "id": "btn_back",
+   "attrs": {
+    "bindtap": "onBackTap"
+   },
+   "props": {
+    "bg": "#00d4d0c8",
+    "color": "#00d4d0c8",
+    "font": {
+     "size": 18,
+     "path": "/system/fonts/defaultFont"
+    },
+    "align": "center",
+    "rect": [
+     16,
+     40,
+     160,
+     56
+    ],
+    "text": "",
+    "p10": 100
+   }
+  }
+ ]
 }

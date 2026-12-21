@@ -91,6 +91,7 @@ LOCALES = ("default", "en-US", "th-TH")
 JERRY_VERSION = 17
 JERRY_FLAGS = (0x100, 0x101)
 DEFAULT_JERRY = "/home/user/jerry-build/build32/bin/jerry-snapshot"
+WIN_JERRY = str(REPO / "tools" / "jerry-win" / "bin" / "jerry-snapshot.exe")  # scripts/jerry_build_win.py
 EXCLUDE_DIRS = {"out", "test", "tests", "tools", "node_modules", "__pycache__"}
 EXCLUDE_SUFFIXES = {".md", ".py", ".pyc", ".sh", ".ps1", ".prc", ".zip", ".snapshot", ".snap"}
 EXCLUDE_NAMES = {"_manifest.json", "_index.tsv"}
@@ -105,11 +106,11 @@ class BuildError(Exception):
 def find_jerry_snapshot(explicit=None):
     if explicit:
         if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
-            return explicit
+            return str(Path(explicit).resolve())
         raise BuildError(f"--jerry-snapshot {explicit!r} is not an executable file")
-    for c in (os.environ.get("JERRY_SNAPSHOT"), DEFAULT_JERRY, shutil.which("jerry-snapshot")):
+    for c in (os.environ.get("JERRY_SNAPSHOT"), WIN_JERRY, DEFAULT_JERRY, shutil.which("jerry-snapshot")):
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
+            return str(Path(c).resolve())
     return None
 
 
@@ -253,7 +254,7 @@ def collect(src: Path, out_dir: Path, binary=None, gen_icon=True):
                     if cached is None:
                         raise BuildError(f"jerry-snapshot not found and no cached snapshot for {name} in "
                                          f"{snap_dirs[0]} or {snap_dirs[1]}. Build the compiler with "
-                                         f"scripts/jerry_build.sh (-> {DEFAULT_JERRY}), or pass --jerry-snapshot "
+                                         f"scripts/jerry_build_win.py (Windows, -> {WIN_JERRY}) or scripts/jerry_build.sh (-> {DEFAULT_JERRY}), or pass --jerry-snapshot "
                                          f"PATH / set $JERRY_SNAPSHOT")
                     if srcmap.get(name) not in (None, sha):
                         print(f"# warning: cached snapshot {cached} is STALE (source {name} changed since it was "

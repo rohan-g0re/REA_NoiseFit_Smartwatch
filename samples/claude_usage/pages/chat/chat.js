@@ -3,12 +3,15 @@
 //
 // Opened from pages/main/main (CHAT pill: pm.navigateTo({url:'pages/chat/chat'})).  Renders systemStorage
 // 'claude.chat' (modules/chatStore: array of {t, who, text}, oldest first) and 'claude.chat.state' ({phase, t, busy}).
-// Labels are single-line [I], so the thread is flattened by chatStore.flatten(): per message one tag line
-// ('YOU  09:41' / 'CLAUDE  09:42') + the text word-wrapped to WRAP chars (at most PER_MSG lines, the rest on the
-// detail page).  The last N_LINES of that list fill ln_0..ln_10 (newest at the bottom); `offset` = lines scrolled
-// back from the bottom, changed by btn_up / btn_dn (right column) or a vertical swipe (STEP lines), reset to 0 when a
-// new message arrives.  tap_i (transparent button over line i) opens pages/chatDetail/chatDetail with
-// value {index: <message index>} (also left in app.getInstance().selMsg).
+// Look: round3 mockup v4_reserve/04_chat with the smaller starburst mic ring of g4_starburst/04_chat.
+// Labels are single-line [I], so the thread is flattened by rowsOf(): per message a gap line (1 px divider, not before
+// the first), one tag line ('You' / orange spark + 'Claude') and the text word-wrapped to WRAP chars (blank lines
+// dropped; at most PER_MSG lines, the last one ending in '...' with a chevron on the middle line when cut; the whole
+// text is on the detail page).  The last N_LINES of that list fill the 8 line slots (newest at the bottom; slot i =
+// div_i / tgy_i / spk_i + tgc_i / ln_i + chev_i); `offset` = lines scrolled back from the bottom, changed by btn_up /
+// btn_dn (transparent, right edge) or a vertical swipe (STEP lines), reset to 0 when a new message arrives; scr_thumb
+// shows the position when the thread is longer than the slots.  tap_i (transparent button over line i) opens
+// pages/chatDetail/chatDetail with value {index: <message index>} (also left in app.getInstance().selMsg).
 //
 // ASK (btn_ask): modules/btlink.cycle(cb) switches the watch's Bluetooth Classic radio off and on again
 // (require('bluetooth').close()/open(), the launcher's own BT toggle); the HFP link reconnecting fires the owner's
@@ -16,11 +19,13 @@
 // close() whatever happens, then retries open() up to 3x at 2 s while isPowerOn() is not true, and onHide/onExit call
 // btlink.ensureOn() (open() when isPowerOn() reads false); (2) if require('bluetooth') is missing or getState()
 // reports an error, the tap shows "BT API unavailable" and does nothing else; (3) a tap while a cycle runs (state phase 'listening' with
-// busy 1 and younger than BUSY_S, or btlink.busy()) is ignored.  Phase: 'listening' busy 1 at the tap (overlay
+// busy 1 and younger than BUSY_S, or btlink.busy()) is ignored.  btn_ask = the mic ring (img_ring; img_ring_on,
+// orange, while the overlay is up); lbl_phase under it says 'Tap to ask' or the phase.  Phase: 'listening' busy 1 at the tap (overlay
 // "Reconnecting..."), then 'listening' busy 0 with t = cycle end (overlay "Listening... / speak now" for LISTEN_S);
 // a 'You' notification (phase 'waiting') or 'Claude' ('answered') closes it, and so does a tap on it once the cycle
 // has ended.  lbl_link = live link state: btlink.getState() on load, every LINK_EVERY ticks and after a cycle, plus
-// btlink.watch() (bt.onStatusChange) registered in onShow and removed in onHide/onExit.
+// btlink.watch() (bt.onStatusChange) registered in onShow and removed in onHide/onExit; shown (top of the screen) only
+// when the link is not connected or the API is unavailable.
 // Redraws on systemStorage.onChange of both keys while loaded, and every TICK_MS while shown (overlay timeout).
 // Notifications: the service routes them (chatStore.handleAny); while this page is shown and the service heartbeat
 // says it is not listening, the page registers its own listener after NOTIF_CHECK_MS (same rule as the main page)
@@ -31,10 +36,11 @@
 (function () {
   var DETAIL_URL = 'pages/chatDetail/chatDetail';
   var HEARTBEAT_KEY = 'claude.usage.svc';
-  var N_LINES = 11;
-  var WRAP = 26;                          // chars per 312 px line at 22 px defaultFont (~12 px/char) [?]
-  var PER_MSG = 8;
-  var STEP = 5;
+  var N_LINES = 8;
+  var WRAP = 23;                          // chars per 290 px line at 23 px Gilroy (p95 width 262 px, max 288)
+  var PER_MSG = 3;
+  var STEP = 4;
+  var THUMB_Y = 46, THUMB_H = 240, THUMB_MIN = 16, THUMB_X = 396, THUMB_W = 3;
   var LISTEN_S = 20;                      // overlay after the cycle ended
   var BUSY_S = 30;                        // a 'busy' state older than this no longer blocks ASK
   var WAIT_S = 180;
@@ -42,10 +48,8 @@
   var LINK_EVERY = 6;
   var NOTIF_CHECK_MS = 1500;
   var NAV_GAP_MS = 800;
-  var C_YOU_TAG = 0xff7fb2e5;
-  var C_CLAUDE_TAG = 0xffd97757;
-  var C_YOU = 0xffc8c8c8;
-  var C_CLAUDE = 0xffffffff;
+  var C_YOU = 0xffdcdad6;
+  var C_CLAUDE = 0xfff0ede8;
   var OV_IDS = ['ov_bg', 'lbl_ov1', 'lbl_ov2', 'lbl_ov3', 'lbl_ov4', 'lbl_ov5', 'btn_ov'];
   var RAW_KEY = 'claude.notif.raw';
   var DBG_W = 38;                         // chars per 330 px line at 16 px [?]
@@ -121,11 +125,44 @@
     return [a.slice(0, DBG_W).replace(/\s+$/, ''), b.slice(0, DBG_W).replace(/\s+$/, '')];
   }
 
+  // last kept line of a cut message + '...' within WRAP chars
+  function ellip(t) {
+    var s = t, k;
+    if (s.length + 3 > WRAP) {
+      s = s.slice(0, WRAP - 3);
+      k = s.lastIndexOf(' ');
+      if (k > WRAP / 2) { s = s.slice(0, k); }
+    }
+    return s.replace(/[\s.,;:]+$/, '') + '...';
+  }
+
+  // thread -> display lines {kind: 'gap'|'tag'|'text', who, idx (message index, -1 for gaps), s, chev}
+  function rowsOf(msgs) {
+    var out = [], i, j, m, lines, all, cut, first = true;
+    if (!(msgs instanceof Array) || !C) { return out; }
+    for (i = 0; i < msgs.length; i++) {
+      m = msgs[i];
+      if (!m || typeof m !== 'object' || (m.who !== 'you' && m.who !== 'claude') || typeof m.text !== 'string') { continue; }
+      if (!first) { out.push({ kind: 'gap', who: m.who, idx: -1, s: '' }); }
+      first = false;
+      out.push({ kind: 'tag', who: m.who, idx: i, s: m.who === 'you' ? 'You' : 'Claude' });
+      all = C.wrap(m.text, WRAP);
+      lines = [];
+      for (j = 0; j < all.length; j++) { if (all[j] !== '') { lines.push(all[j]); } }
+      cut = lines.length > PER_MSG;
+      if (cut) { lines = lines.slice(0, PER_MSG); lines[PER_MSG - 1] = ellip(lines[PER_MSG - 1]); }
+      for (j = 0; j < lines.length; j++) {
+        out.push({ kind: 'text', who: m.who, idx: i, s: lines[j], chev: cut && j === 1 });
+      }
+    }
+    return out;
+  }
+
   // Pure: thread + state + scroll offset + link/cycle results + clock -> {bag, lineMsg, offset}.
-  // lineMsg[i] = index (in msgs) of the message shown on line i, -1 for an empty line.  Exported for tests.
+  // lineMsg[i] = index (in msgs) of the message shown on line i, -1 for an empty or gap line.  Exported for tests.
   function view(msgs, st, offset, link, cyc, nowS, raw) {
-    var out = {}, flat = [], total, maxOff, off, start, i, k, ln, lineMsg = [], pi, ct, ph, dt;
-    if (C) { try { flat = C.flatten(msgs, WRAP, PER_MSG); } catch (e) { flat = []; } }
+    var out = {}, flat = [], total, maxOff, off, start, i, k, ln, lineMsg = [], pi, ct, ph, dt, th, linkOk;
+    try { flat = rowsOf(msgs); } catch (e) { flat = []; }
     total = flat.length;
     maxOff = total > N_LINES ? total - N_LINES : 0;
     off = isInt(offset) ? offset : 0;
@@ -134,31 +171,33 @@
     start = total > N_LINES ? total - N_LINES - off : 0;
     for (i = 0; i < N_LINES; i++) {
       k = start + i;
-      if (k < total) {
-        ln = flat[k];
-        out['ln_' + i] = { visible: true, value: ln.s,
-          foreground: ln.kind === 'tag' ? (ln.who === 'you' ? C_YOU_TAG : C_CLAUDE_TAG) : (ln.who === 'you' ? C_YOU : C_CLAUDE) };
-        out['tap_' + i] = { visible: true };
-        lineMsg.push(ln.idx);
-      } else {
-        out['ln_' + i] = hide();
-        out['tap_' + i] = hide();
-        lineMsg.push(-1);
-      }
+      ln = k < total ? flat[k] : null;
+      out['div_' + i] = (ln && ln.kind === 'gap') ? { visible: true } : hide();
+      out['tgy_' + i] = (ln && ln.kind === 'tag' && ln.who === 'you') ? { visible: true, value: ln.s } : hide();
+      out['spk_' + i] = (ln && ln.kind === 'tag' && ln.who === 'claude') ? { visible: true } : hide();
+      out['tgc_' + i] = (ln && ln.kind === 'tag' && ln.who === 'claude') ? { visible: true, value: ln.s } : hide();
+      out['ln_' + i] = (ln && ln.kind === 'text') ? { visible: true, value: ln.s, foreground: ln.who === 'you' ? C_YOU : C_CLAUDE }
+                                                  : hide();
+      out['chev_' + i] = (ln && ln.chev) ? { visible: true } : hide();
+      out['tap_' + i] = (ln && ln.idx >= 0) ? { visible: true } : hide();
+      lineMsg.push(ln ? ln.idx : -1);
     }
-    out.lbl_up = start > 0 ? { visible: true } : hide();
     out.btn_up = start > 0 ? { visible: true } : hide();
-    out.lbl_dn = off > 0 ? { visible: true } : hide();
     out.btn_dn = off > 0 ? { visible: true } : hide();
+    if (total > N_LINES) {
+      th = Math.max(THUMB_MIN, Math.round(THUMB_H * N_LINES / total));
+      out.scr_thumb = { visible: true, rect: { x: THUMB_X, y: THUMB_Y + Math.round((THUMB_H - th) * start / maxOff),
+                                               width: THUMB_W, height: th } };
+    } else {
+      out.scr_thumb = hide();
+    }
     out.lbl_empty = total === 0 ? { visible: true, value: 'No messages yet' } : hide();
-    out.lbl_empty2 = total === 0 ? { visible: true, value: 'tap ASK and speak' } : hide();
-    out.lbl_title = { visible: true, value: 'CLAUDE CHAT' };
-    out.lbl_back = { visible: true };
+    out.lbl_empty2 = total === 0 ? { visible: true, value: 'tap the mic and speak' } : hide();
     out.btn_back = { visible: true };
-    out.ask_bg = { visible: true };
-    out.lbl_ask = { visible: true, value: 'ASK' };
     out.btn_ask = { visible: true };
-    out.lbl_link = { visible: true, value: linkText(link) };
+    linkOk = !!link && typeof link === 'object' && !!link.ok && link.connected === true;
+    out.lbl_link = (link && typeof link === 'object' && !linkOk) ? { visible: true, value: linkText(link) }
+                                                                  : { hide: true, value: linkText(link) };
 
     pi = phaseInfo(st, nowS);
     ph = '';
@@ -171,7 +210,9 @@
     } else if (pi.phase === 'answered' && C) {
       ph = 'answered ' + C.hhmm(st.t);
     }
-    out.lbl_phase = ph ? { visible: true, value: ph } : hide();
+    out.lbl_phase = { visible: true, value: ph ? ph : 'Tap to ask' };
+    out.img_ring = pi.listening ? hide() : { visible: true };
+    out.img_ring_on = pi.listening ? { visible: true } : hide();
     dt = dbgText(raw);
     out.lbl_dbg1 = { visible: true, value: dt[0] };
     out.lbl_dbg2 = dt[1] ? { visible: true, value: dt[1] } : hide();
@@ -237,6 +278,7 @@
     dbgText: dbgText,
     linkText: linkText,
     phaseInfo: phaseInfo,
+    rowsOf: rowsOf,
     onLoad: function (o) {
       this.leaving = false;
       this.offset = 0;
