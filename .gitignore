@@ -32,3 +32,8 @@ samples/claude_app/out/
 watch-dump/
 samples/claude_usage/out/
 samples/hello_js/out/
+
+# generated face sources + built .dial files (regenerate with scripts/make_faces.py + scripts/face_build.py)
+samples/faces/
+# monochrome Sport build: derived from the vendor app bundle -> never on main
+samples/sport_mono/out/
