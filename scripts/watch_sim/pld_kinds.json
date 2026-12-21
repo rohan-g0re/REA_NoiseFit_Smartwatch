@@ -1,0 +1,8 @@
+{
+ "_doc": "Extra / corrected PLB property kinds (scripts/pld_tool.py KINDS syntax: c u32 colour, h u16, w u32, s string, f font, r rect, e flag, xN raw). watch_sim.py merges these into pld_tool.KINDS at import (they win over pld_tool's entries) so the stock Sport app's layouts parse. Fitted 2026-12-21 by hand from the hex of com.realthread.Sport mainWindow.pld (scrollbar2, type 2), newMovingPage.pld (card1/card2 type 6, DotIndicator1 type 9), movingEventControl.pld (clockScreenBtn type 7), moving_offside_panel2.pld (BarCode_pay type 3); checked: 174/179 layouts of Sport + launcher + Timer + Calculator parse to the last byte (before: 166; launcher aboutDevice and shortcut_panel parse now too, so pld_tool's earlier fitted kinds 0x06:7 'e' and 0x09:9/10/11 'e'/'e'/'r' were wrong). Still unknown: type 0x1a, 0x17 prop 0xd4, 0x22 (chart), 0x26 (path view) -> calibrationPage, movingBloodOxygenIntroduce, movingHeartratePanel, result_gps_panel, result_graph_panel. Move into pld_tool.py when its owner agrees.",
+ "0x02": {"1": "c", "3": "f", "4": "h", "7": "w", "8": "w", "9": "w", "10": "w", "11": "w", "12": "w", "13": "w", "14": "w", "15": "w", "16": "w", "17": "w", "18": "c"},
+ "0x03": {"7": "s"},
+ "0x06": {"7": "h"},
+ "0x07": {"8": "s", "9": "s"},
+ "0x09": {"9": "w", "10": "w", "11": "w", "12": "h"}
+}

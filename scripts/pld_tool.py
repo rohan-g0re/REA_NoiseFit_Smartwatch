@@ -11,6 +11,7 @@ The payload kind of a property depends on (widget type, propId) and is taken fro
 Usage:
     python -I scripts/pld_tool.py dump FILE.pld            # -> layout JSON on stdout (round-trips through build)
     python -I scripts/pld_tool.py build LAYOUT.json OUT.pld
+    python -I scripts/pld_tool.py roundtrip FILE.pld ...      # dump -> build byte-exact check (exit 1 on any miss)
     python -I scripts/pld_tool.py icon {usage|hello} OUT.png [SIZE]   # generated 100x100 RGBA PNG app icon
     python -I scripts/pld_tool.py icon-pgf {usage|hello|IN.png} OUT [SIZE]   # same as fmt-1 PGF (optional; app_build
                                                            # keeps PNG icons, which render on the watch)
@@ -49,7 +50,8 @@ TRANSPARENT = 0x00D4D0C8        # "none" background used by every shipped label 
 
 # ------------------------------------------------------------------------------------------- property kinds
 # c = u32 colour, r = rect 4 x i16, s = u16 len + UTF-8, f = font (u16 size + s), h = u16, w = u32,
-# e = flag (no payload), l = u16 count + count x s, xN = N raw bytes.   [C: 267/267 shipped layouts round-trip]
+# e = flag (no payload), l = u16 count + count x s, p = point 2 x i32 [x, y], xN = N raw bytes.
+# [C: 267/267 shipped layouts round-trip; 2026-12-05: + all 14 panels/*.pld of the 9 watch faces bolt01-08, bolt47]
 BASE_KINDS = {0: "c", 2: "s", 5: "e", 6: "r"}
 KINDS = {
     0x0e: {0: "c", 2: "s", 6: "r"},
@@ -59,7 +61,11 @@ KINDS = {
     0x04: {0: "c", 1: "c", 2: "s", 3: "f", 4: "h", 5: "e", 6: "r", 7: "s", 8: "e", 9: "e", 10: "w", 11: "e",
            12: "s", 13: "s"},
     0x05: {2: "s"},
-    0x08: {11: "w", 12: "x8", 13: "x8", 14: "x8"},
+    # clock (faces' "QCCLOCK"): 7/8/9 hour/minute/second hand image path; 12/13/14 the matching hand's pivot
+    # [x, y] in that image's pixels (2 x i32: hand images are drawn pointing up, pivot = (w/2, hub row), often h);
+    # each hand rotates about the centre of rect.  Pivots were "x8" before; "p" re-encodes the same 8 bytes.
+    # 11 = u32, always 0 [I].
+    0x08: {7: "s", 8: "s", 9: "s", 11: "w", 12: "p", 13: "p", 14: "p"},
     0x0c: {7: "h", 8: "w", 9: "h", 10: "w", 11: "w"},
     0x0d: {1: "c", 3: "f", 4: "h", 7: "s", 8: "w"},
     0x14: {0: "c", 1: "c", 3: "f", 4: "h", 6: "r", 7: "h", 8: "w", 9: "w", 10: "w", 11: "c", 12: "c", 13: "f",
@@ -94,6 +100,10 @@ PROP_NAMES = {
     0x0d: dict(_TEXT),
     0x04: dict(_TEXT, image=12, pressedImage=13),
     0x0a: dict(_COMMON, image=7),
+    # watch faces (dials): root is a panel (0x0f) whose id = the .pld basename; children draw in order (first =
+    # bottom).  Unnamed face props: button p10 = 200 everywhere [I: press/long-press ms?], panel p7 = 0 [I],
+    # textbox p8 = line height px (34 for a 2-line 68 px box) [I], clock p11 = 0 [I].
+    0x08: dict(_COMMON, hourImage=7, minuteImage=8, secondImage=9, hourPivot=12, minutePivot=13, secondPivot=14),
 }
 ALIGN_NAMES = {"center": 0x44, "left": 0x41, "right": 0x42, "top-left": 0x11, "top": 0x14, "bottom": 0x24,
                "top-right": 0x12, "bottom-right": 0x22, "bottom-left": 0x21}
@@ -150,6 +160,8 @@ def _read_prop(r, wtype, pid):
         return True
     if k == "l":
         return [r.s() for _ in range(r.u16())]
+    if k == "p":
+        return list(struct.unpack("<2i", r.take(8)))
     return r.take(int(k[1:])).hex()          # xN
 
 
@@ -232,6 +244,10 @@ def _enc_prop(wtype, pid, v):
         return out
     if k == "l":
         return out + struct.pack("<H", len(v)) + b"".join(_s16(x) for x in v)
+    if k == "p":
+        if len(v) != 2:
+            raise PldError("point needs 2 values")
+        return out + struct.pack("<2i", *[int(x) for x in v])
     raw = bytes.fromhex(v)
     if len(raw) != int(k[1:]):
         raise PldError("prop %d needs %s bytes" % (pid, k[1:]))
@@ -735,6 +751,18 @@ def main(argv):
     if argv[0] == "dump" and len(argv) == 2:
         sys.stdout.write(dump_json(open(argv[1], "rb").read()) + "\n")
         return 0
+    if argv[0] == "roundtrip" and len(argv) >= 2:
+        bad = 0
+        for fp in argv[1:]:
+            blob = open(fp, "rb").read()
+            try:
+                ok = build_pld(parse_pld(blob)) == blob and build_pld(json.loads(dump_json(blob))) == blob
+                msg = "exact" if ok else "MISMATCH"
+            except PldError as e:
+                ok, msg = False, "ERROR %s" % e
+            bad += 0 if ok else 1
+            print("%-8s %s" % (msg, fp))
+        return 1 if bad else 0
     if argv[0] == "build" and len(argv) == 3:
         data = build_pld_from_json(argv[1])
         with open(argv[2], "wb") as f:
