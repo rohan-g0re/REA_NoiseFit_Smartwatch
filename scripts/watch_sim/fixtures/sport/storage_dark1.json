@@ -1,0 +1,21 @@
+{
+ "_doc": "systemStorage a set-up watch already has, for the stock com.realthread.Sport app (watch_sim.py run ... --storage scripts/watch_sim/fixtures/sport/storage.json). Values are plausible, not measured [I]; key names [C] from the app's bytecode: userPhysicalInfo (dailyStateData @0xc68 reads .birthday, crashes when missing), heartRateZone (5 zone lower bounds, movingDataInit), unitLength (0 = km), heartSportWarn.",
+ "userPhysicalInfo": {
+  "birthday": "1996-06-15",
+  "height": 175,
+  "weight": 72,
+  "sex": 1
+ },
+ "heartRateZone": [
+  114,
+  133,
+  152,
+  171,
+  190
+ ],
+ "unitLength": 0,
+ "heartSportWarn": {
+  "enable": false
+ },
+ "sports.darkMode": 1
+}
