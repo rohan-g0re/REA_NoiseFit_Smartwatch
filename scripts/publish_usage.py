@@ -47,6 +47,8 @@ FILES = ("usage.json", "usage.txt", "usage.ics")
 # Watch display limits (characters of unescaped text).
 SUMMARY_MAX, DESC_MAX = 60, 250
 HISTORY_DAYS = 7  # all-day events: today + previous days, 7 max
+# Windows: children get no console window, so a pythonw scheduled run stays invisible.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class GhError(RuntimeError):
@@ -234,7 +236,7 @@ def validate_ics(text):
 def build(weekly_budget=None):
     """One log scan (--json); text lines reproduce claude_usage.py's formats, plus the plan-limit % and Days."""
     p = subprocess.run([sys.executable, "-I", USAGE_SCRIPT, "--json"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, creationflags=NO_WINDOW)
     if p.returncode != 0:
         raise RuntimeError("claude_usage.py failed: %s" % p.stderr.strip())
     data = json.loads(p.stdout)
@@ -270,7 +272,7 @@ def build(weekly_budget=None):
 def gh(args, input_text=None):
     try:
         p = subprocess.run(["gh"] + args, input=input_text, capture_output=True,
-                           text=True, encoding="utf-8")
+                           text=True, encoding="utf-8", creationflags=NO_WINDOW)
     except FileNotFoundError:
         raise GhError("gh CLI not found on PATH")
     if p.returncode != 0:

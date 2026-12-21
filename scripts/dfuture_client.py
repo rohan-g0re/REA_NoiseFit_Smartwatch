@@ -65,6 +65,17 @@ Commands (read-only unless --i-understand):
     send APPID INTENT [JSON]       app message {"intent","data","taskId"} to watch app APPID (msg_recv_ubjson), print
                                    the reply carrying the same taskId; JSON may be @file.json; --no-reply = taskId -1,
                                    --timeout S bounds the wait                             -- requires --i-understand
+    dial-install FILE.dial         watch face: push FILE to /download/<id>.dial, ffi svc_dial_install(path\0, alias\0)
+                                   (30 s), print code + meaning, remove the staged file (as NoiseFit does, success or
+                                   failure), then svc_dial_info + svc_dial_get_current
+                                     --id ID        default: "id" from app.json inside a CR container, else file stem
+                                     --alias A      default: str(time.time()), e.g. "1796501168.3428211"
+                                     --apply        then ffi svc_dial_apply(id\0)
+                                     --keep-staged  leave /download/<id>.dial on the watch -- requires --i-understand
+    dial-uninstall ID              ffi svc_dial_uninstall(id\0) (10 s), then list + current -- requires --i-understand
+    dial-apply / dial-hide / dial-unhide ID
+                                   ffi svc_dial_apply / svc_dial_hide / svc_dial_unhide(id\0), then list + current
+                                                                                           -- requires --i-understand
 
 stdlib only; pyserial for --serial, bleak for --ble. Windows-friendly (no uvloop, no signals).
 """
@@ -424,6 +435,61 @@ APP_INSTALL_CODES = {
     102: "permission exception",
     103: "unknown error",
 }
+
+
+# watch-face ("dial") ffi return codes (wearable/dial.py:32-208, the vendor's meanings)
+DIAL_INSTALL_CODES = {
+    0: "success",
+    1: "bad id",
+    2: "bad resource path",
+    3: "number of installed dial faces reached the upper limit",
+    4: "dial JSON information incorrect",
+    5: "busy",
+    6: "bad alias",
+}
+DIAL_OP_CODES = {
+    "svc_dial_uninstall": {0: "success", 1: "bad id", 2: "installed-dials info wrong"},
+    "svc_dial_apply": {0: "success", 1: "bad id", 2: "installed-dials info wrong",
+                       3: "dial is hidden, not allowed to apply"},
+    "svc_dial_hide": {0: "success"},
+    "svc_dial_unhide": {0: "success"},
+    "svc_set_dial_order_info": {0: "success"},
+}
+DIAL_OP_TIMEOUTS = {"svc_dial_uninstall": 10.0}            # others: no timeout given in dial.py -> 10 s here [I]
+DIAL_CMDS = {"dial-uninstall": "svc_dial_uninstall", "dial-apply": "svc_dial_apply", "dial-hide": "svc_dial_hide",
+             "dial-unhide": "svc_dial_unhide"}
+
+
+def dial_code_text(func: str, code) -> str:
+    table = DIAL_INSTALL_CODES if func == "svc_dial_install" else DIAL_OP_CODES.get(func, {0: "success"})
+    if code is None:
+        return "no return value (empty ffi reply)"
+    return table.get(code, "unrecognised code")
+
+
+def dial_id_from_container(data: bytes) -> str | None:
+    """Best effort: if FILE is a CR v1 container (scripts/prc_tool.py) holding an app.json with an "id", return it.
+    prc_tool is loaded by path so this works under `python -I` (no script dir on sys.path). Any failure -> None."""
+    if data[:4] != b"CR\x01\x00":
+        return None
+    try:
+        import importlib.util
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prc_tool.py")
+        spec = importlib.util.spec_from_file_location("_prc_tool_for_dials", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        want = mod.bkdr131("app.json")
+        for loc in mod.parse_prc(data)["locales"]:
+            for e in loc["entries"]:
+                if e["hash"] == want:
+                    j = json.loads(data[e["off"]:e["off"] + e["size"]].decode("utf-8"))
+                    v = j.get("id") if isinstance(j, dict) else None
+                    if v not in (None, ""):
+                        return str(v)
+    except Exception:
+        return None
+    return None
 
 
 def s32(v: int) -> int:
@@ -868,6 +934,63 @@ class Session:
             res["installed"] = f"<{e}>"
         return res
 
+    # watch faces ("dials") -- wearable/dial.py
+    async def dial_list(self, timeout: float = 10.0):
+        """svc_dial_info, empty body, 10 s -> JSON array [{id,alias,version,group,isHide,isEditable}]; dial.py falls
+        back to a UBJSON-wrapped JSON string, so try that too; anything else is returned as text."""
+        raw = await self.exec_svc("svc_dial_info", b"", timeout=timeout)
+        try:
+            return json.loads(raw.rstrip(b"\0").decode("utf-8"))
+        except Exception:
+            pass
+        try:
+            v = ubjson_loadb(raw)
+            return json.loads(v) if isinstance(v, (str, bytes)) else v
+        except Exception:
+            return raw.decode("utf-8", "replace")
+
+    async def dial_current(self, timeout: float = 10.0) -> str:
+        """svc_dial_get_current -> plain string (the current dial id), dial.py:148-155."""
+        return (await self.exec_svc("svc_dial_get_current", b"", timeout=timeout)).rstrip(b"\0").decode("utf-8", "replace")
+
+    async def dial_ffi(self, func: str, *strs: str, timeout: float = 10.0):
+        """ffi FUNC(U8[] s\\0, ...) -> int code (signed), or None on an empty ret. Every dial call takes only
+        NUL-terminated strings, encoded exactly like user_app_install's path (arg_str(nul=True)). retry=0: never
+        re-send a state-changing call."""
+        r = await self.ffi(func, *(arg_str(x, nul=True) for x in strs), timeout=timeout, retry=0)
+        return s32(r[0]) if r and isinstance(r[0], int) else None
+
+    async def dial_op(self, func: str, dial_id: str) -> int | None:
+        return await self.dial_ffi(func, dial_id, timeout=DIAL_OP_TIMEOUTS.get(func, 10.0))
+
+    async def install_dial(self, data: bytes, dial_id: str, alias: str, keep_staged: bool = False,
+                           progress=None) -> dict:
+        """dial.py:32-116: push the .dial to /download/<id>.dial, ffi svc_dial_install(path\\0, alias\\0) (30 s), then
+        remove the staged file whether the install succeeded or not, then read back svc_dial_info / current."""
+        remote = f"{APP_STAGING_DIR}/{dial_id}.dial"
+        res = {"id": dial_id, "alias": alias, "staged": remote,
+               "push": await self.write_file(remote, data, progress=progress)}
+        if not res["push"]["verified"]:
+            raise UrpcError(f"staged size mismatch: {res['push']['remote_size']} != {len(data)}")
+        code = await self.dial_ffi("svc_dial_install", remote, alias, timeout=30.0)
+        res.update(code=code, meaning=dial_code_text("svc_dial_install", code), ok=code == 0)
+        if not keep_staged:
+            try:
+                res["staged_removed"] = (await self.remove(remote)) == 0 if await self.access(remote) else "gone"
+            except UrpcError as e:
+                res["staged_removed"] = f"<{e}>"
+        res.update(await self.dial_state())
+        return res
+
+    async def dial_state(self) -> dict:
+        out = {}
+        for k, fn in (("dials", self.dial_list), ("current", self.dial_current)):
+            try:
+                out[k] = await fn()
+            except UrpcError as e:
+                out[k] = f"<{e}>"
+        return out
+
     async def device_info_json(self, timeout: float = 3.0) -> dict:
         try:
             di = json.loads((await self.exec_svc("device_info", timeout=timeout)).decode("utf-8", "replace"))
@@ -1129,7 +1252,8 @@ async def run(a):
                 print(f"\nauto-detect failed: {e}")
         return
 
-    gated = {"call", "timesync", "account", "activate", "push", "rm", "install", "uninstall", "launch", "send"}
+    gated = {"call", "timesync", "account", "activate", "push", "rm", "install", "uninstall", "launch", "send",
+             "dial-install", *DIAL_CMDS}
     if a.cmd in gated and not a.i_understand:
         raise SystemExit(f"'{a.cmd}' writes to the watch; re-run with --i-understand")
 
@@ -1227,6 +1351,31 @@ async def run(a):
             print(f"# app_launch({a.name!r}) -> {rc} ({'success' if rc == 1 else 'failed'}; 1 = success)")
             if rc != 1:
                 raise SystemExit(2)
+        elif a.cmd == "dial-install":
+            with open(a.dial_file, "rb") as f:
+                data = f.read()
+            print(f"# dial-install id={a.dial_id!r} alias={a.alias!r} ({a.dial_id_source})", file=sys.stderr)
+            res = await sess.install_dial(data, a.dial_id, a.alias, keep_staged=a.keep_staged, progress=_progress)
+            print(file=sys.stderr)
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            print(f"# svc_dial_install({res['staged']!r}, {a.alias!r}) -> {res['code']} ({res['meaning']})")
+            if not res["ok"]:
+                raise SystemExit(2)
+            if a.apply:
+                code = await sess.dial_op("svc_dial_apply", a.dial_id)
+                print(f"# svc_dial_apply({a.dial_id!r}) -> {code} ({dial_code_text('svc_dial_apply', code)})")
+                print("current:", json.dumps((await sess.dial_state())["current"]))
+                if code != 0:
+                    raise SystemExit(2)
+        elif a.cmd in DIAL_CMDS:
+            func = DIAL_CMDS[a.cmd]
+            code = await sess.dial_op(func, a.name)
+            print(f"# {func}({a.name!r}) -> {code} ({dial_code_text(func, code)})")
+            st = await sess.dial_state()
+            print("all:", json.dumps(st["dials"], indent=2, ensure_ascii=False))
+            print("current:", json.dumps(st["current"]))
+            if code != 0:
+                raise SystemExit(2)
         elif a.cmd == "send":
             # Phone -> watch app message, the same msg_recv_ubjson envelope NoiseFit uses (Session.app_message).
             # [?] Whether a homebrew app replies, and with what, is up to the app: the client waits for a watch->phone
@@ -1300,7 +1449,9 @@ async def _loopback() -> dict:
     wfs = {"/system/apps/launcher/app.prc": bytearray(wfile)}
     wdirs = {"/", "/system", "/system/apps", "/system/apps/launcher"}
     wfds, wnext_fd = {}, [3]
-    wlog = {"ffi": [], "installed": [], "launched": [], "cleanup": []}
+    wlog = {"ffi": [], "installed": [], "launched": [], "cleanup": [], "dial_install": []}
+    wdials = [{"id": "60001001", "alias": "photo", "version": "1", "group": "", "isHide": False, "isEditable": True}]
+    wcur = ["60001001"]
     NEG1 = 0xFFFFFFFF                                     # -1 as the watch's U32 ret
     sess: Session
 
@@ -1423,6 +1574,39 @@ async def _loopback() -> dict:
                         rsp(pkt, arg(U32, 0))
                     else:
                         rsp(pkt, arg(U32, 1))
+                elif fn == "svc_dial_install":
+                    alias = a[2].rstrip(b"\0").decode() if len(a) > 2 and isinstance(a[2], bytes) else ""
+                    wlog["dial_install"].append((p1, alias))
+                    did = p1.rsplit("/", 1)[-1][:-len(".dial")] if p1.endswith(".dial") else ""
+                    if p1 not in wfs:
+                        code = 2                          # bad resource path
+                    elif not did:
+                        code = 1                          # bad id
+                    elif not alias:
+                        code = 6                          # bad alias
+                    else:
+                        wdials[:] = [d for d in wdials if d["id"] != did]
+                        wdials.append({"id": did, "alias": alias, "version": "1", "group": "", "isHide": False,
+                                       "isEditable": False})
+                        code = 0
+                    rsp(pkt, arg(U32, code))
+                elif fn in ("svc_dial_uninstall", "svc_dial_apply", "svc_dial_hide", "svc_dial_unhide"):
+                    d = next((x for x in wdials if x["id"] == p1), None)
+                    if d is None:
+                        code = 1                          # bad id
+                    elif fn == "svc_dial_uninstall":
+                        wdials.remove(d)
+                        if wcur[0] == p1:
+                            wcur[0] = wdials[0]["id"] if wdials else ""
+                        code = 0
+                    elif fn == "svc_dial_apply":
+                        code = 3 if d["isHide"] else 0    # 3 = hidden, not allowed to apply
+                        if not code:
+                            wcur[0] = p1
+                    else:
+                        d["isHide"] = fn == "svc_dial_hide"
+                        code = 0
+                    rsp(pkt, arg(U32, code))
                 elif fn == "app_launch":
                     ok_ = p1 in wlog["installed"]
                     if ok_:
@@ -1434,6 +1618,10 @@ async def _loopback() -> dict:
                 rsp(pkt, b"ok")
             elif name == "device_info":
                 rsp(pkt, json.dumps({"model": "fake", "activation_time": wstate["activation_time"]}).encode())
+            elif name == "svc_dial_info":
+                rsp(pkt, json.dumps(wdials).encode())
+            elif name == "svc_dial_get_current":
+                rsp(pkt, wcur[0].encode())
             elif name == "svc_user_app_installed_info":
                 rsp(pkt, json.dumps([{"id": i} for i in wlog["installed"]]).encode())   # real keys [?]
             elif name == "svc_systemstorage_set":
@@ -1490,9 +1678,27 @@ async def _loopback() -> dict:
     # send: phone -> homebrew app message (taskId 3 after battery=1, activate=2), then a fire-and-forget one
     sent = await sess.app_message("com.claude.hello", 1, {"text": "hi"}, timeout=2)
     sent_nr = await sess.app_message("com.claude.hello", 2, {}, want_reply=False, timeout=2)
-    return {"sent": sent, "sent_nr": sent_nr, "msg_in": wlog["msg_in"][-2:], "inst": inst, "bad": bad, "launch_ok": launch_ok, "launch_bad": launch_bad, "un_ok": un_ok,
+    # dials: install (push /download/<id>.dial + ffi + staged removal + list), apply, hide -> apply refused (3),
+    # unhide, apply, uninstall, uninstall again (1), bad id apply (1), keep-staged install
+    dl = {}
+    dl["inst"] = await sess.install_dial(b"FAKEDIAL" * 200, "face1", "1796501168.3428211")
+    dl["staged_after"] = "/download/face1.dial" in wfs
+    dl["apply"] = await sess.dial_op("svc_dial_apply", "face1")
+    dl["cur1"] = await sess.dial_current()
+    dl["hide"] = await sess.dial_op("svc_dial_hide", "60001001")
+    dl["apply_hidden"] = await sess.dial_op("svc_dial_apply", "60001001")
+    dl["unhide"] = await sess.dial_op("svc_dial_unhide", "60001001")
+    dl["apply_back"] = await sess.dial_op("svc_dial_apply", "60001001")
+    dl["un"] = await sess.dial_op("svc_dial_uninstall", "face1")
+    dl["un_again"] = await sess.dial_op("svc_dial_uninstall", "face1")
+    dl["apply_bad"] = await sess.dial_op("svc_dial_apply", "nope")
+    dl["keep"] = await sess.install_dial(b"x" * 10, "face2", "a", keep_staged=True)
+    dl["kept"] = "/download/face2.dial" in wfs
+    dl["state"] = await sess.dial_state()
+    dl["calls"] = list(wlog["dial_install"])
+    return {"dl": dl, "sent": sent, "sent_nr": sent_nr, "msg_in": wlog["msg_in"][-2:], "inst": inst, "bad": bad, "launch_ok": launch_ok, "launch_bad": launch_bad, "un_ok": un_ok,
             "un_again": un_again, "download_left": sorted(p for p in wfs if p.startswith("/download/") and
-                                                          not p.startswith("/download/sub/")),
+                                                          not p.startswith("/download/sub/") and not p.endswith(".dial")),
             "launched": list(wlog["launched"]), "installed_after": list(wlog["installed"]),
             "fds_after_apps": dict(wfds),
             "ver": info["udbd.ver"], "block": info["block_size"], "info": di, "battery": bat,
@@ -1647,6 +1853,44 @@ def selftest() -> int:
            ("com.claude.hello", b'{"intent": 2, "data": {}, "taskId": -1}')])
     check("loopback send reply", got_e2e["sent"], {"intent": 1, "data": {"echo": {"text": "hi"}}, "taskId": 3})
     check("loopback send --no-reply", got_e2e["sent_nr"], None)
+    dl = got_e2e["dl"]
+    di_ = dl["inst"]
+    check("loopback dial-install code", (di_["code"], di_["meaning"], di_["ok"]), (0, "success", True))
+    check("loopback dial-install staged/verified/removed", (di_["staged"], di_["push"]["verified"],
+                                                            di_["staged_removed"], dl["staged_after"]),
+          ("/download/face1.dial", True, True, False))
+    check("loopback dial-install ffi args (path, alias)", dl["calls"][0], ("/download/face1.dial", "1796501168.3428211"))
+    check("loopback dial-install list", [d["id"] for d in di_["dials"]], ["60001001", "face1"])
+    check("loopback dial apply + current", (dl["apply"], dl["cur1"]), (0, "face1"))
+    check("loopback dial hide -> apply refused 3 -> unhide -> apply",
+          (dl["hide"], dl["apply_hidden"], dl["unhide"], dl["apply_back"]), (0, 3, 0, 0))
+    check("loopback dial uninstall (0, then 1 bad id), apply bad id", (dl["un"], dl["un_again"], dl["apply_bad"]),
+          (0, 1, 1))
+    check("loopback dial --keep-staged", (dl["keep"]["code"], "staged_removed" in dl["keep"], dl["kept"]),
+          (0, False, True))
+    check("loopback dial final state", ([d["id"] for d in dl["state"]["dials"]], dl["state"]["current"]),
+          (["60001001", "face2"], "60001001"))
+    check("svc_dial_install ffi body", ffi_input("svc_dial_install", arg_str("/download/f.dial", nul=True),
+                                                 arg_str("1.5", nul=True)).hex(" "),
+          "81 10 00 " + b"svc_dial_install".hex(" ") + " 81 11 00 " + b"/download/f.dial\0".hex(" ") +
+          " 81 04 00 " + b"1.5\0".hex(" "))
+    check("dial code text", (dial_code_text("svc_dial_install", 3), dial_code_text("svc_dial_apply", 3),
+                             dial_code_text("svc_dial_uninstall", 2)),
+          ("number of installed dial faces reached the upper limit", "dial is hidden, not allowed to apply",
+           "installed-dials info wrong"))
+    try:
+        import importlib.util
+        import os
+        spec = importlib.util.spec_from_file_location(
+            "_prc_tool_selftest", os.path.join(os.path.dirname(os.path.abspath(__file__)), "prc_tool.py"))
+        prc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prc)
+        cont = prc.build_prc({"app.json": b'{"id": "com.claude.face", "name": "x"}', "app.js": b"JRRY"})
+        check("dial id from CR app.json", (dial_id_from_container(cont), dial_id_from_container(b"PK\x03\x04")),
+              ("com.claude.face", None))
+    except Exception as e:                                   # prc_tool missing/changed: report, do not crash
+        check("dial id from CR app.json", f"<{e}>", "com.claude.face")
+
     # send envelope to a homebrew app, byte-exact (same encoder the launcher vector above was checked against)
     check("send envelope ubjson", ubjson_dumpb(app_msg_envelope("com.claude.hello", b'{"a":1}', 1700000000000)).hex(),
           "7b550466726f6d53550570686f6e655502746f535510" + b"com.claude.hello".hex() + "5504626f64797b5503746167535507"
@@ -1671,8 +1915,12 @@ def _check_remote(ap, remote, what: str):
 def validate_write_args(ap, a):
     """Check every write-side command's arguments before any transport is opened."""
     import os
-    if a.cmd != "install" and (a.launch or a.keep_staged):
-        ap.error("--launch / --keep-staged only apply to install")
+    if a.cmd != "install" and a.launch:
+        ap.error("--launch only applies to install")
+    if a.cmd not in ("install", "dial-install") and a.keep_staged:
+        ap.error("--keep-staged only applies to install / dial-install")
+    if a.cmd != "dial-install" and (a.alias is not None or a.dial_id is not None or a.apply):
+        ap.error("--alias / --id / --apply only apply to dial-install")
     if a.cmd == "stat":
         if len(a.rest) < 2 or not a.rest[1].startswith("/"):
             ap.error("stat REMOTE required (absolute watch path)")
@@ -1702,6 +1950,30 @@ def validate_write_args(ap, a):
         if head != b"CR\x01\x00":
             print(f"# warning: {base} does not start with 'CR' 01 00 (not a CR .prc package). The watch rejected a ZIP "
                   f"live with code 2; build with scripts/app_build.py (docs/app-package.md). Continuing.", file=sys.stderr)
+    elif a.cmd == "dial-install":
+        if len(a.rest) < 2:
+            ap.error("dial-install FILE.dial [--id ID] [--alias ALIAS] [--apply] [--keep-staged] required")
+        a.dial_file = a.rest[1]
+        if not os.path.isfile(a.dial_file):
+            ap.error(f"dial-install: file {a.dial_file!r} not found")
+        if a.dial_id is not None:
+            a.dial_id_source = "--id"
+        else:
+            with open(a.dial_file, "rb") as f:
+                a.dial_id = dial_id_from_container(f.read())
+            a.dial_id_source = "app.json id in the container"
+            if not a.dial_id:
+                a.dial_id = os.path.splitext(os.path.basename(a.dial_file))[0]
+                a.dial_id_source = "file stem"
+        if not a.dial_id or any(not (c.isalnum() or c in "._-") for c in a.dial_id):
+            ap.error(f"dial-install: id {a.dial_id!r} must be [A-Za-z0-9._-] only (it becomes /download/<id>.dial)")
+        if a.alias is None:
+            a.alias = str(time.time())
+        if not a.alias or "\0" in a.alias:
+            ap.error("dial-install: --alias must be a non-empty string without NUL")
+    elif a.cmd in DIAL_CMDS:
+        if not a.name or "\0" in a.name:
+            ap.error(f"{a.cmd} ID required (see `dials` for the ids)")
     elif a.cmd in ("uninstall", "launch"):
         if not a.name or "\0" in a.name:
             ap.error(f"{a.cmd} {'APPID' if a.cmd == 'uninstall' else 'URI'} required")
@@ -1733,7 +2005,7 @@ def main(argv=None):
     ap.add_argument("cmd", choices=["selftest", "scan", "gatt", "linkup", "info", "version", "dials", "apps", "ls",
                                     "caps", "call", "timesync", "env", "battery", "listen", "steps",
                                     "account", "pull", "activate", "stat", "push", "rm", "install", "uninstall",
-                                    "launch", "send"])
+                                    "launch", "send", "dial-install", *DIAL_CMDS])
     ap.add_argument("addr", nargs="?", help="BT MAC (with --rfcomm or --ble); omit with --serial")
     ap.add_argument("rest", nargs="*", help="ls: PATH; call: NAME [JSON|hex:..]")
     ap.add_argument("--service", help="vendor service UUID (16-bit like 0800 or full)")
@@ -1759,7 +2031,12 @@ def main(argv=None):
                     help="activate: skip the trailing SystemStorage {cameraDisplay:1} write")
     ap.add_argument("--launch", action="store_true", help="install: launch the app after installing (U32 launch=1)")
     ap.add_argument("--keep-staged", action="store_true",
-                    help="install: leave /download/<archive> on the watch (NoiseFit always removes it)")
+                    help="install / dial-install: leave the staged file in /download on the watch "
+                         "(NoiseFit always removes it)")
+    ap.add_argument("--alias", help="dial-install: alias string (default str(time.time()), as the vendor app does)")
+    ap.add_argument("--id", dest="dial_id", help="dial-install: dial id (default app.json id in the container, else "
+                                                 "the file stem); staged as /download/<id>.dial")
+    ap.add_argument("--apply", action="store_true", help="dial-install: svc_dial_apply(id) after a successful install")
     ap.add_argument("--no-reply", action="store_true", help="send: fire-and-forget (taskId -1), do not wait")
     ap.add_argument("-v", "--verbose", action="store_true", help="hexdump every chunk")
     a = ap.parse_args(argv)

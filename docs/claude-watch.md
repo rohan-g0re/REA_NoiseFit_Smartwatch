@@ -103,6 +103,9 @@ Status:
   (the headset/"calling" device), Windows auto-connects it and the iPhone stops seeing the watch. Fix: Windows
   Settings → Bluetooth → remove the watch's classic entry. The BLE link the build tools use does not need that
   pairing.
+- **The laptop's LE bond evicts the phone's.** The watch keeps one LE bond. Pair the laptop only for an install
+  session (`python scripts/ble_pair.py pair`), unpair right after (`... unpair`), and expect to re-pair the phone
+  in NoiseFit afterwards.
 - **Reinstalling the app from the laptop**: turn the iPhone's Bluetooth **off** first. NoiseFit holds the watch's LE
   link, and the watch accepts only one LE central. Turn it back on when the install finishes.
 - **The watch's Voice Assistant app** is a Siri trigger over HFP. It is not used here, and having Siri off is fine.
@@ -126,6 +129,7 @@ Status:
 | `You` appears, no `Claude` | Phone locked? Open the Claude app once, check you are signed in, and run **Claude Watch** by hand to see the error |
 | Answer spoken but not shown on the watch | The second Show Notification needs title `Claude` (not `Claude usage`) and body = Ask Claude's output |
 | Watch Bluetooth looks off after ASK | The app re-opens it within 4 s. If not, use the watch's own Bluetooth toggle and report it (this should not happen) |
+| Watch shows Connected in iOS Bluetooth but NoiseFit says not paired / trying to reconnect | The laptop holds the watch's single LE bond (it evicted the phone's). On the PC: `python scripts/ble_pair.py unpair`, radio off. On the phone: Forget the watch, remove it in NoiseFit, restart the watch, Pair again in NoiseFit, Allow notifications |
 | `BT API unavailable` on ASK | Third-party apps can't use `require('bluetooth')` on this firmware: ASK can't work. Run **Claude Watch** from the phone instead; answers still reach the chat |
 
 ## 6. For the builder (laptop)

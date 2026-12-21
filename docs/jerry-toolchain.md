@@ -58,6 +58,50 @@ source gives a different file: it adds a `PUSH_LITERAL 'use strict'; POP_BLOCK` 
 on shutdownGPS). Either form should run on the watch (strictness is not in the header flags), but `--strict` matches
 the watch exactly.
 
+## 1a. Windows (native, Zig)
+
+No WSL, cmake, admin rights or installed C compiler needed. Built and checked on the Windows 11 ARM64 laptop
+(2026-12-21).
+
+```
+python -I scripts/jerry_build_win.py          # idempotent; about 2 min the first time, under 1 s when up to date
+tools\jerry-win\bin\jerry-snapshot.exe generate --strict -o OUT.js IN.js
+python -I scripts/app_build.py samples/claude_usage --jerry-snapshot tools\jerry-win\bin\jerry-snapshot.exe -o OUT_DIR
+tools\jerry-win\bin\jerry.exe --exec-snapshot prelude.snap --exec-snapshot OUT.js --exec-snapshot post.snap
+```
+
+What the script does (everything lands under the gitignored `tools/`):
+1. Downloads the official Zig **0.17.1** `zig-aarch64-windows` zip from ziglang.org, checks the SHA256 pinned in the
+   script (`4789895b…7c15`, taken from `ziglang.org/download/index.json`), and unpacks it to `tools/zig/`. `zig cc` is
+   clang with mingw-w64 headers and libraries; the target is native `aarch64-windows-gnu`.
+2. Exports the source with `git archive tools-jerry tools-jerry/jerryscript` into `tools/jerry-src/`. The shared
+   working tree is never checked out. It then applies the same `--strict` patch as `jerry_build.sh` to that copy.
+3. Compiles without cmake. It passes the defines that the `jerry_build.sh` `build.py` line makes cmake pass:
+   `JERRY_CPOINTER_32_BIT`, `JERRY_ENABLE_ERROR_MESSAGES`, `CONFIG_DISABLE_ES2015` (es5.1),
+   `JERRY_ENABLE_SNAPSHOT_SAVE/EXEC` and `CONFIG_MEM_HEAP_AREA_SIZE=524288`, with no line info and float64 by
+   default. The build type is MinSizeRel (`-Os`, `JERRY_NDEBUG`) and jerry-libm is on. `jerry-core` is compiled as
+   one unit, the same way as upstream's `ENABLE_ALL_IN_ONE`. The script runs one compiler at a time; pass `-j N` to
+   run more. Objects go to `tools/jerry-win/obj/` and the two executables to `tools/jerry-win/bin/`.
+4. Self-test. The globalData source compiles to sha1 `9dd48091…`, byte-identical to the watch's file, with header
+   JRRY / 17 / 0x100. A regex module gets 0x101. An arrow function is rejected. `jerry.exe` runs a snapshot and
+   prints `answer 42 b 0.30000000000000004`.
+
+One host-only difference from upstream: mingw's `gettimeofday` reports the Windows time zone, while glibc reports 0.
+Left alone, `jerry.exe` would compute `Date` in local time. The script force-includes a small shim into
+`jerry-port/default/default-date.c`, so `Date` runs in UTC as it did on the WSL build. This has no effect on
+snapshot bytes.
+
+Results [C]:
+- All 11 `samples/claude_usage` modules compile **byte-identical** to the WSL-built cache in `out/snap/`.
+- `app_build.py` gives `com.claude.usage.prc` identical to `samples/claude_usage/out/` (sha1 `1355d30c…`) and
+  `com.claude.hello.prc` identical to the installed `samples/hello_js/out/` build (sha1 `d3dfd747…`).
+- `app_build.py --selftest` passes with `JERRY_SNAPSHOT` set.
+- `samples/claude_usage/test_harness.py` passes 232/232 checks. It needs a `--jerry-bin` directory that also holds
+  extensionless `jerry` / `jerry-snapshot` copies, because it looks for those names.
+
+Gotcha: give `--jerry-snapshot` a backslash or absolute path. `subprocess` on Windows cannot start a relative path
+written with forward slashes (`tools/jerry-win/...` fails with WinError 2).
+
 ## 2. Header and the global flags 0x100 / 0x101
 
 Header layout (all little-endian u32) [C] `jerry-core/api/jerry-snapshot.h:24-34`:
