@@ -889,6 +889,18 @@ def main(argv):
             and sd["lbl_k2"].get("visible") is True and sd["lbl_v2"].get("hide") is True
             and sd["img_go"].get("visible") is True,
             q([sd.get("lbl_big"), sd.get("lbl_v1")]))
+    h.check("main: no week.cost_cents -> 7-day cost '--', 7-day tokens = week.tok",
+            sd["lbl_k3"].get("visible") is True and sd["lbl_v3"].get("value") == "--"
+            and sd["lbl_v4"].get("value") not in (None, "", "--"), q([sd.get("lbl_v3"), sd.get("lbl_v4")]))
+    P3 = json.loads(q(P2))
+    P3["week"].update({"cost_cents": 218804, "tok": 6519196400})
+    sd = screen(P3, label="cost")
+    h.check("main: 7-day cost '$2,188' (week.cost_cents), 7-day tokens '6.5B'",
+            sd["lbl_v3"].get("value") == "$2,188" and sd["lbl_v4"].get("value") == "6.5B",
+            q([sd.get("lbl_v3"), sd.get("lbl_v4")]))
+    P3["week"]["cost_cents"] = 4567
+    sd = screen(P3, label="cost2")
+    h.check("main: small cost keeps cents '$45.67'", sd["lbl_v3"].get("value") == "$45.67", q(sd.get("lbl_v3")))
     sd = screen(PAYLOAD, label="nopct")
     h.check("main no pct: big '--', '%' hidden", sd["lbl_big"].get("value") == "--" and sd["lbl_pct"].get("hide") is True)
     p = json.loads(q(P2)); p["week"]["pct"] = 150; p["sess"]["pct"] = None
@@ -985,6 +997,14 @@ def main(argv):
     got = dict((k, sd.get(k, {}).get("value")) for k in want)
     h.check("detail index 3: 558 / M / Thu 29, no '% of week' line", got == want and "lbl_share" not in sd
             and "img_sep" not in sd, q(got))
+    Pc = json.loads(q(P2)); Pc["week"]["cdays"] = [0, 0, 81785, 15273, 99, 123456, 13489]
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 3});\n" % DET, store=stored(Pc), label="detcost")
+    sdc = last_setdata(ev, "SETDATA_DETAIL")
+    rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 5});\n" % DET, store=stored(Pc), label="detcost5")
+    sdc5 = last_setdata(ev, "SETDATA_DETAIL")
+    h.check("detail: week.cdays -> date line 'Thu 29   $152.73', '$1,235' for >= $1,000",
+            sdc["lbl_date"].get("value") == "Thu 29   $152.73" and sdc5["lbl_date"].get("value") == "Sat 31   $1,235",
+            q([sdc.get("lbl_date"), sdc5.get("lbl_date")]))
     vis = [i for i in range(48) if sd.get("tkw_%d" % i, {}).get("visible")]
     org = [i for i in range(48) if sd.get("tko_%d" % i, {}).get("visible")]
     h.check("detail index 3: dial 21 of 48 ticks lit (20 white + tick 20 orange), unit right of the number",

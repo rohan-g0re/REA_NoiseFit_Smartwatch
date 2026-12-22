@@ -260,7 +260,8 @@ def validate(p):
     if p.get("act") not in (0, 1):
         errs.append("act must be 0 or 1")
     shapes = {"today": ("tok", "in", "out", "cache", "sess"), "week": ("tok", "sess"), "month": ("tok",)}
-    optional = {"today": ("cost_cents",), "week": ("days", "day0", "pct", "resets", "psrc"), "month": ()}
+    optional = {"today": ("cost_cents",), "week": ("days", "day0", "pct", "resets", "psrc", "cost_cents", "cdays"),
+                "month": ("cost_cents",)}
     for sect, keys in shapes.items():
         d = p.get(sect)
         if not isinstance(d, dict):
@@ -273,6 +274,13 @@ def validate(p):
             errs.append("%s has unknown keys %s" % (sect, sorted(extra)))
         if "cost_cents" in d:
             need_int("%s.cost_cents" % sect, d["cost_cents"])
+    cdays = (p.get("week") or {}).get("cdays")
+    if cdays is not None:
+        if not (isinstance(cdays, list) and len(cdays) == 7):
+            errs.append("week.cdays must be a list of 7 ints")
+        else:
+            for i, v in enumerate(cdays):
+                need_int("week.cdays[%d]" % i, v)
     days = (p.get("week") or {}).get("days")
     if days is not None:
         if not (isinstance(days, list) and len(days) == 7):

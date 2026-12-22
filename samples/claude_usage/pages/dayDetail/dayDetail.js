@@ -10,7 +10,7 @@
 // k = round(48 * share / 100) of them clockwise from 12 o'clock: tkw_0..tkw_(k-2) white, tko_(k-1) orange (static
 // images, only visible/hide change).  lbl_big = the number part of human(tok) ('558', Gilroy-Bold, centred at x 200),
 // lbl_unit = its suffix ('M' / 'B' / 'k', orange superscript; its x follows the number's width, estimated from the
-// font's advance widths).  Footer: lbl_date 'Wed 28' (or 'Today'), centred.
+// font's advance widths).  Footer: lbl_date 'Wed 28   $817.85' (or 'Today ...'; the day's T3 cost from week.cdays when present), centred.
 // No daily data -> "no daily data".  Back: btn_back / btn_back2 (bindtap onBackTap) or swipe right -> navigateBack.
 (function () {
   var N_TICKS = 48;
@@ -38,6 +38,21 @@
     if (i < 0) { i = asIndex(o); }
     try { if (i < 0 && inst && typeof inst === 'object') { i = asIndex(inst.selDay); } } catch (e2) {}
     return i < 0 ? 6 : i;
+  }
+
+  // cents -> '$817.85' (< $1,000) or '$1,234'; '' when absent (payloads without week.cdays)
+  function money(c) {
+    var d, s, out;
+    if (typeof c !== 'number' || !isFinite(c) || Math.floor(c) !== c || c < 0) { return ''; }
+    if (c < 100000) { return '$' + Math.floor(c / 100) + '.' + (c % 100 < 10 ? '0' : '') + (c % 100); }
+    d = Math.round(c / 100); s = String(d); out = '';
+    while (s.length > 3) { out = ',' + s.slice(-3) + out; s = s.slice(0, -3); }
+    return '$' + s + out;
+  }
+
+  // week.cdays[i] of the stored payload, or undefined
+  function dayCents(rec, i) {
+    try { return rec.p.week.cdays instanceof Array ? rec.p.week.cdays[i] : undefined; } catch (e) { return undefined; }
   }
 
   // '558M' -> ['558', 'M'], '742' -> ['742', '']
@@ -80,7 +95,9 @@
     x = BIG_CX + Math.round(numWidth(parts[0]) / 2) + UNIT_GAP;
     out.lbl_unit = parts[1] ? { visible: true, value: parts[1], rect: { x: x, y: UNIT_Y, width: UNIT_W, height: UNIT_H } }
                             : { hide: true };
-    out.lbl_date = { visible: true, value: isToday ? 'Today' : (r.wd !== '' ? r.wd + ' ' + r.dd : 'Day ' + (r.i - 6)) };
+    x = money(dayCents(rec, index));
+    out.lbl_date = { visible: true, value: (isToday ? 'Today' : (r.wd !== '' ? r.wd + ' ' + r.dd : 'Day ' + (r.i - 6))) +
+                                           (x !== '' ? '   ' + x : '') };
     return out;
   }
 

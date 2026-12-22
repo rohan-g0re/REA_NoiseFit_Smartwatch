@@ -13,6 +13,7 @@
 // null, '~83' for psrc 'budget'; 3+ chars go to the smaller lbl_big3) with the orange superscript '%' (lbl_pct /
 // lbl_pct3, hidden for '--'); white, amber >= 90 %, grey when the payload is stale.  Ledger rows: 'Resets' |
 // lbl_v1 = week.resets_txt ('Sun 16:59', phone line) or week.resets (unix) as watch-local 'Thu 09:00', else '--';
+// '7-day cost' | lbl_v3 = week.cost_cents as '$2,188' ('--' without it); '7-day tokens' | lbl_v4 = week.tok ('6.5B');
 // 'Last 7 days >' opens pages/days/days (btn_week covers the number and both rows, bindtap onWeekTap,
 // pm.navigateTo({url}) = Timer onClickCustomBtn / Calculator tipPress shape, watch-app-api.md 3.1).  Row 3: the chat
 // bubble (img_chat; btn_chat, bindtap onChatTap -> pages/chat/chat, shown in every state) and lbl_footer, the dim
@@ -39,8 +40,8 @@
   var CHAT_URL = 'pages/chat/chat';
   var NAV_GAP_MS = 800;                   // ignore a second tap this soon after a navigation (double push) [I]
   var WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  var DATA_IDS = ['lbl_big', 'lbl_big3', 'lbl_pct', 'lbl_pct3', 'lbl_k1', 'lbl_v1', 'lbl_k2', 'lbl_v2', 'img_go',
-    'lbl_footer', 'btn_week'];
+  var DATA_IDS = ['lbl_big', 'lbl_big3', 'lbl_pct', 'lbl_pct3', 'lbl_k1', 'lbl_v1', 'lbl_k3', 'lbl_v3', 'lbl_k4',
+    'lbl_v4', 'lbl_k2', 'lbl_v2', 'img_go', 'lbl_footer', 'btn_week'];
 
   var touch = null;
   var transitions = null;
@@ -106,6 +107,16 @@
 
   function two(n) { return n < 10 ? '0' + n : String(n); }
 
+  // cents -> '$2,188' (>= $100, whole dollars with thousands commas) or '$12.34'; '--' when absent
+  function money(c) {
+    var d, s, out;
+    if (!isInt(c) || c < 0) { return DASH; }
+    if (c < 10000) { return '$' + Math.floor(c / 100) + '.' + two(c % 100); }
+    d = Math.round(c / 100); s = String(d); out = '';
+    while (s.length > 3) { out = ',' + s.slice(-3) + out; s = s.slice(0, -3); }
+    return '$' + s + out;
+  }
+
   // week.resets (unix secs) -> watch-local 'Thu 09:00'; '' when absent / invalid
   function resetsText(w) {
     var d;
@@ -163,6 +174,10 @@
     rt = resetsText(w);
     out.lbl_k1 = show({});
     out.lbl_v1 = show({ value: rt === '' ? DASH : rt });
+    out.lbl_k3 = show({});
+    out.lbl_v3 = show({ value: money(w.cost_cents) });
+    out.lbl_k4 = show({});
+    out.lbl_v4 = show({ value: human(w.tok) });
     out.lbl_k2 = show({});
     out.lbl_v2 = { hide: true };
     out.img_go = show({});

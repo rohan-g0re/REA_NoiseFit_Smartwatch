@@ -175,6 +175,9 @@ def main(argv=None):
                     help="send with a taskId and wait for the app's ack (default: fire-and-forget, taskId -1)")
     ap.add_argument("--reply-timeout", type=float, default=6.0, help="--want-reply wait, s (default %(default)s)")
     ap.add_argument("--prices", metavar="FILE", help="passed to usage_payload: adds today.cost_cents")
+    ap.add_argument("--source", choices=("t3", "logs"), default="t3",
+                    help="t3 = T3 Code's usage, all environments (scripts/t3_payload.py, default); "
+                         "logs = this laptop's Claude Code logs only (scripts/usage_payload.py)")
     ap.add_argument("-v", "--verbose", action="store_true", help="hexdump every BLE chunk (dfuture_client -v)")
     a = ap.parse_args(argv)
     if a.attempts < 1:
@@ -182,7 +185,7 @@ def main(argv=None):
 
     up = _load("usage_payload")
     try:
-        payload = up.build(prices_path=a.prices)
+        payload = _load("t3_payload").build() if a.source == "t3" else up.build(prices_path=a.prices)
     except Exception as e:
         log_line("build FAIL %s: %s" % (type(e).__name__, e))
         return EXIT_BUILD
