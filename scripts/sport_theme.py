@@ -5,30 +5,29 @@ Offline only: reads the stock Exercise app (watch-dump/system/apps/com.realthrea
 app.prc with the SAME id. It never talks to the watch. Background and the dark spec: docs/exercise-theme.md.
 
 The flag (contract with the Settings toggle "Dark mode for exercises"):
-    systemStorage.getItem('sports.darkMode') == 1  -> dark, anything else (0, missing, undefined, error) = stock
-(the free global stock modules/eventControl.js reads 'screen.exercise_on_mode' with; loose == so the string '1'
-also counts). It is read ONCE, when the app's first module
-needs it (app start); switching while the app runs takes effect at the next app start.
+    systemStorage.getItem('sports.darkMode') === 1 or '1'  -> dark; anything else (0, missing, error) = stock.
+Read on EVERY launch (every App() call), never cached: the watch keeps require() results for the life of the app's
+JS context, which the service keeps alive, so v1's flag module (read once) stayed dark after the switch went to 0.
 
-Mechanism (every edit to a stock file is an equal-length literal patch; new code is three tiny modules):
-  * The stock files all stay in the container under their own names, byte-identical (service/, app.json,
-    values/, every page, panel, image, module). Only app.js and the modules listed below are replaced by
-    "dispatchers"; their stock bytes move to modulec/<name>.js unchanged.
-  * A second, monochrome page set lives beside the stock one: every pages/<p>/<p>.{js,pld} has a twin
-    pagem/<p>/<p>.{js,pld}, every panels/<x>.pld a twin panelm/<x>.pld, every images... image a twin imagem...
-    The twins are the exercise_mono "dark" recolour of the stock file, plus equal-length renames of the path
-    literals inside them (pages/ -> pagem/, panels/ -> panelm/, images -> imagem), so a dark page only ever
-    navigates to dark pages and draws dark images/panels. A twin that equals its stock file shares its blob
-    (an extra table entry, no extra bytes).
+Mechanism (v2, after v1 failed on the watch with "TypeError: Module invalid: /modulem/app"):
+  * Firmware rule [C/I]: require() rejects a file whose top level does not return an object. Every stock module
+    ends `return module.exports`; app.js and pages return undefined, so a copy of app.js cannot be required.
+  * app.js = stock app.js with ONE equal-length literal patch: require('system.deviceinfo') ->
+    require('/modules/sportThm'). The new module returns require('system.deviceinfo') itself (same object), and
+    wraps the global App() once per JS context. At each Sport App() call the wrapper reads the flag; if dark it
+    requires one dark module twin as a probe, then sets the App's first page to pagem/mainWindow/mainWindow and
+    wraps onHide (hands globalData.sport the dark eventControl). Any error -> the untouched stock config.
+  * Every other stock file stays in the container under its own name, byte-identical (service/, app.json,
+    values/, every page, panel, image and module).
+  * A second, monochrome set lives beside the stock one: pages/<p>/<p>.{js,pld} -> pagem/<p>/<p>.{js,pld},
+    panels/<x>.pld -> panelm/<x>.pld, images... -> imagem..., and each module whose dark version differs ->
+    modules/<name minus last char>_.js (still under modules/, the only directory stock code requires from).
+    The twins are the exercise_mono "dark" recolour plus equal-length renames of the path literals inside them,
+    so a dark page only navigates to dark pages and requires dark modules. A twin equal to its stock file shares
+    the blob (an extra table entry, no extra bytes).
   * Names of ~330 stock images are not known (built at run time), but the twin's name differs from the stock
     name in ONE character at a known index, and the CR table's field4 gives every entry's name length, so the
     twin's BKDR-131 hash is computed without the name: h' = h + (c' - c) * 131^(n-1-i) mod 2^32.
-  * app.js (new):        require(theme.dark ? '/modulem/app' : '/modulec/app')   (stock app code / its dark twin;
-                          the twin differs only in App({page: 'pagem/mainWindow/mainWindow'}) and one image path)
-  * modules/<X>.js (new): module.exports = require(theme.dark ? '/modulem/X' : '/modulec/X')  for each module
-                          whose dark twin differs (colours, page/panel/image paths). One instance per run, so app
-                          code, stock pages and dark pages share the same module state.
-  * modules/sportTheme.js (new): reads the flag once, exports {dark: 0|1}. Any error -> 0 (stock).
 
 Usage:
   python -I scripts/sport_theme.py build [SRC.prc] OUTDIR [--jerry-snapshot EXE]
@@ -60,33 +59,72 @@ M32 = 0xFFFFFFFF
 
 # (stock prefix of the runtime name, twin prefix, index of the one changed character)
 TWINS = (("pages/", "pagem/", 4), ("panels/", "panelm/", 5), ("images", "imagem", 5))
-STOCK_DIR, DARK_DIR = "modulec", "modulem"          # stock bytes of replaced files / their dark twins
+MOD_TWIN_CHAR = "_"           # dark twin of modules/<name>.js = modules/<name minus last char>_.js (same length)
+HOOK_NAME = "modules/sportThm.js"
+HOOKED_REQUIRE = "system.deviceinfo"       # app.js literal patched to '/modules/sportThm' (same length, 17)
+PROBE_MODULE = "privatetoptitle"           # dark twin required once before a dark launch is committed
+STOCK_PAGE, DARK_PAGE = "pages/mainWindow/mainWindow", "pagem/mainWindow/mainWindow"
 
-THEME_JS = r"""(function () {
-  // sports.darkMode: 1 = dark (monochrome) exercise screens, anything else = stock colours.
-  // Written by the Settings toggle into the global systemStorage, read the way modules/eventControl.js reads
-  // 'screen.exercise_on_mode'. Missing key -> undefined / 'undefined' -> stock.
-  var dark = 0;
-  try {
-    if (systemStorage.getItem('%s') == 1) { dark = 1; }
-  } catch (e) {
-    dark = 0;
+HOOK_JS = r"""(function () {
+  // Exercise theme hook, written by scripts/sport_theme.py.  app.js requires this file instead of
+  // 'system.deviceinfo' (one equal-length literal patch) and gets exactly require('system.deviceinfo') back.
+  // Side effect, once per JS context: the global App() is wrapped.  On every App() call of the Sport app (every
+  // launch runs app.js) the wrapper reads sports.darkMode afresh; 1 -> first page pagem/mainWindow (monochrome page
+  // set), anything else or any error -> the stock config, untouched.  Nothing here is cached across launches: the
+  // watch keeps require() results for the life of the app's JS context (the service keeps it alive), which is why
+  // v1's cached flag module stayed dark after the switch went to 0.
+  var dev = require('system.deviceinfo');
+  function isDark() {
+    var v;
+    try { v = systemStorage.getItem('%(key)s'); } catch (e) { return false; }
+    return v === 1 || v === '1';
   }
-  module.exports = { dark: dark };
+  function darken(cfg) {
+    var oh = cfg.onHide;
+    require('/modules/%(probe)s');                 // throws if the dark modules cannot load -> stay stock
+    cfg.page = '%(dark)s';
+    if (typeof oh === 'function') {
+      // stock onHide stores the stock eventControl in globalData.sport for epoPromptPage; a dark session uses the
+      // dark twin, so hand that one over instead
+      cfg.onHide = function () {
+        var r = oh.apply(this, arguments);
+        try {
+          var gd = require('globalData');
+          if (gd && gd.sport && gd.sport.eventControl) { gd.sport.eventControl = require('/modules/%(evc)s'); }
+        } catch (e) { }
+        return r;
+      };
+    }
+  }
+  try {
+    if (typeof App === 'function' && !App.sportThemeHook) {
+      var realApp = App;
+      var hook = function (cfg) {
+        if (cfg && cfg.data && cfg.data.first_run_flag_id === 'SportFirstRun' && cfg.page === '%(stock)s' &&
+            isDark()) {
+          var page = cfg.page, onHide = cfg.onHide;
+          try { darken(cfg); } catch (e) { cfg.page = page; cfg.onHide = onHide; }
+        }
+        return realApp.apply(this, arguments);
+      };
+      hook.sportThemeHook = 1;
+      App = hook;
+    }
+  } catch (e) { }
+  module.exports = dev;
   return module.exports;
 })();
-""" % FLAG_KEY
+"""
 
-APP_JS = r"""(function () {
-  require(require('/modules/sportTheme').dark ? '/%s/app' : '/%s/app');
-})();
-""" % (DARK_DIR, STOCK_DIR)
 
-DISPATCH_JS = r"""(function () {
-  module.exports = require(require('/modules/sportTheme').dark ? '/%s/%%s' : '/%s/%%s');
-  return module.exports;
-})();
-""" % (DARK_DIR, STOCK_DIR)
+def mod_twin(base):
+    """modules/<base>.js -> the dark twin's base name: last character replaced by MOD_TWIN_CHAR."""
+    return base[:-1] + MOD_TWIN_CHAR
+
+
+def hook_js(twinned):
+    return HOOK_JS % {"key": FLAG_KEY, "probe": mod_twin(PROBE_MODULE), "dark": DARK_PAGE, "stock": STOCK_PAGE,
+                      "evc": mod_twin("eventControl") if "eventControl" in twinned else "eventControl"}
 
 
 def recompress(pgf):
@@ -137,9 +175,12 @@ class Renamer(object):
 
     def __init__(self, hashes):
         self.H = hashes
+        self.mods = set()     # module base names that have a dark twin (/modules/<x> -> /modules/<mod_twin(x)>)
 
     def map(self, s):
         H, b = self.H, prc_tool.bkdr131
+        if s.startswith("/modules/") and s[9:] in self.mods:
+            return "/modules/" + mod_twin(s[9:])
         if s.startswith("pages/"):
             if s == "pages/" or b(s + ".js") in H:
                 return "pagem/" + s[6:]
@@ -235,9 +276,9 @@ def build(src, outdir, exe=JERRY_SNAPSHOT):
     H = {e["hash"] for L in info["locales"] for e in L["entries"]}
     ren = Renamer(H)
     rep = {"source": {"path": src, "bytes": len(data), "sha1": hashlib.sha1(data).hexdigest()},
-           "flag": {"api": "global systemStorage.getItem", "key": FLAG_KEY, "dark_when": "== 1"},
+           "flag": {"api": "global systemStorage.getItem", "key": FLAG_KEY, "dark_when": "=== 1 or === '1', read at every App() call"},
            "renames": [], "twins": {"pages": 0, "panels": 0, "images": 0, "shared_blob": 0, "own_blob": 0},
-           "skipped_no_twin": [], "dispatched": [], "new_files": {}}
+           "skipped_no_twin": [], "module_twins": [], "new_files": {}}
 
     pool = _pool_entries(info)
     nm_of = {int(x["hash"], 16): x["name"] for x in man["locales"]["default"]["entries"]}
@@ -259,6 +300,64 @@ def build(src, outdir, exe=JERRY_SNAPSHOT):
     def file_of(root, e):
         b = blob_of[(e["off"], e["size"])]
         return os.path.join(root, *b["path"].split("/"))
+
+    # modules: a dark twin under a sibling name (modules/<name minus last char>_.js) when the dark version (colours +
+    # page/panel/image path renames) differs from stock.  Stock pages, app.js and the service keep requiring the
+    # stock files; dark pages require the twins (equal-length literal rename).  No dispatchers: v1's dispatchers and
+    # cached flag module chose once per JS context, and the watch keeps that context across launches.
+    svc_lits = set()
+    for e, plen, nm in seq:
+        if nm and nm.startswith("service/") and stock_bytes[e["hash"]][:4] == b"JRRY":
+            svc_lits |= {v for _o, k, v in snap_disasm.Snap(stock_bytes[e["hash"]]).literal_table() if k == "str"}
+    replaced = {}             # name -> new bytes
+    extra = {}                # new name -> bytes
+    mod_logs = {}
+    for e, plen, nm in seq:
+        if not nm or not (nm.startswith("modules/") and nm.endswith(".js")):
+            continue
+        stock = stock_bytes[e["hash"]]
+        log = []
+        base = nm[:-3].split("/")[-1]
+        tname = "modules/%s.js" % mod_twin(base)
+        mono_b = ren.js(open(file_of(mono, e), "rb").read(), log, tname)
+        if mono_b == stock:
+            continue
+        if prc_tool.bkdr131(tname) in H or tname in extra:
+            raise SystemExit("module twin name %s collides" % tname)
+        ren.mods.add(base)
+        mod_logs[tname] = log
+        cdiff = [x for x in mrep["scripts"].get(nm, []) if x.get("kind") in ("color-string", "glow-background-removed")
+                 or (x.get("kind") == "number-color?" and x.get("patched"))]
+        extra[tname] = mono_b
+        rep["module_twins"].append({"file": nm, "dark_twin": tname, "colour_edits": len(cdiff), "path_edits": len(log),
+                                    "required_by_service": ("modules/" + base in svc_lits
+                                                            or "/modules/" + base in svc_lits)})
+    for t in rep["module_twins"]:
+        rep["renames"].extend(mod_logs[t["dark_twin"]])
+    if mod_twin(PROBE_MODULE) + "" not in {x["dark_twin"][8:-3] for x in rep["module_twins"]}:
+        raise SystemExit("probe module %s has no dark twin" % PROBE_MODULE)
+
+    # app.js: stock bytes with ONE equal-length literal patch, require('system.deviceinfo') -> '/modules/sportThm'
+    app_e = next(e for e, plen, nm in seq if nm == "app.js")
+    app_b = bytearray(stock_bytes[app_e["hash"]])
+    sn = snap_disasm.Snap(bytes(app_b))
+    hooked = "/" + HOOK_NAME[:-3]
+    assert len(hooked) == len(HOOKED_REQUIRE)
+    hits = [(o, v) for o, k, v in sn.literal_table() if k == "str" and v == HOOKED_REQUIRE]
+    if len(hits) != 1:
+        raise SystemExit("app.js: expected one literal %r, found %d" % (HOOKED_REQUIRE, len(hits)))
+    p = sn.lit_off + hits[0][0]
+    assert struct.unpack_from("<H", app_b, p)[0] == len(HOOKED_REQUIRE)
+    app_b[p + 2:p + 2 + len(hooked)] = hooked.encode()
+    snap_disasm.Snap(bytes(app_b))
+    replaced["app.js"] = bytes(app_b)
+    rep["app_js_patch"] = {"literal": HOOKED_REQUIRE, "now": hooked, "literal_table_offset": hits[0][0]}
+    src_hook = hook_js(ren.mods)
+    extra[HOOK_NAME] = compile_js(src_hook, exe)
+    rep["new_files"][HOOK_NAME] = {"source": src_hook, "bytes": len(extra[HOOK_NAME])}
+    for k in extra:
+        if prc_tool.bkdr131(k) in H:
+            raise SystemExit("new file %s collides with an existing hash" % k)
 
     twin_rows = []
     for i, (e, plen, nm) in enumerate(seq):
@@ -306,41 +405,6 @@ def build(src, outdir, exe=JERRY_SNAPSHOT):
                           "share_of": e["hash"] if share else None, "stock_hash": e["hash"], "new": new, "pre": pre,
                           "idx": idx})
         H.add(h2)
-
-    # modules / app.js: dispatch when the dark twin (colours + path renames) differs from stock
-    svc_lits = set()
-    for e, plen, nm in seq:
-        if nm and nm.startswith("service/") and stock_bytes[e["hash"]][:4] == b"JRRY":
-            svc_lits |= {v for _o, k, v in snap_disasm.Snap(stock_bytes[e["hash"]]).literal_table() if k == "str"}
-    replaced = {}             # name -> new bytes (dispatcher)
-    extra = {}                # new name -> bytes
-    for e, plen, nm in seq:
-        if not nm or not (nm == "app.js" or (nm.startswith("modules/") and nm.endswith(".js"))):
-            continue
-        stock = stock_bytes[e["hash"]]
-        log = []
-        mono_b = ren.js(open(file_of(mono, e), "rb").read(), log, nm)
-        if mono_b == stock:
-            continue
-        base = nm[:-3].split("/")[-1]
-        if nm != "app.js" and ("modules/" + base in svc_lits or "/modules/" + base in svc_lits):
-            raise SystemExit("%s is required by the service and would change; refusing" % nm)
-        rep["renames"].extend(log)
-        cdiff = [x for x in mrep["scripts"].get(nm, []) if x.get("kind") in ("color-string", "glow-background-removed")
-                 or (x.get("kind") == "number-color?" and x.get("patched"))]
-        extra["%s/%s.js" % (STOCK_DIR, base)] = stock
-        extra["%s/%s.js" % (DARK_DIR, base)] = mono_b
-        src_js = APP_JS if nm == "app.js" else DISPATCH_JS % (base, base)
-        replaced[nm] = compile_js(src_js, exe)
-        rep["dispatched"].append({"file": nm, "stock_copy": "%s/%s.js" % (STOCK_DIR, base),
-                                  "dark_copy": "%s/%s.js" % (DARK_DIR, base),
-                                  "colour_edits": len(cdiff), "path_edits": len(log)})
-        rep["new_files"][nm] = {"source": src_js, "bytes": len(replaced[nm])}
-    extra["modules/sportTheme.js"] = compile_js(THEME_JS, exe)
-    rep["new_files"]["modules/sportTheme.js"] = {"source": THEME_JS, "bytes": len(extra["modules/sportTheme.js"])}
-    for k in extra:
-        if prc_tool.bkdr131(k) in H:
-            raise SystemExit("new file %s collides with an existing hash" % k)
 
     # ------------------------------------------------------------------ assemble (own writer: unknown names)
     # pool order: code files by name, then resources by 'res/'+name (docs/prc-format.md section 5). Unknown names
@@ -418,7 +482,7 @@ def build(src, outdir, exe=JERRY_SNAPSHOT):
     materialize(out_prc, os.path.join(outdir, "sim_theme"), extra_names=_names_for(rep, twin_rows, extra, nm_of))
     print("wrote %s  %d bytes (source %d), %d entries per locale" % (out_prc, len(out), len(data), len(rows)))
     print("  twins: %s" % rep["twins"])
-    print("  dispatched: %s" % ", ".join(d["file"] for d in rep["dispatched"]))
+    print("  module twins: %s" % ", ".join(d["dark_twin"] for d in rep["module_twins"]))
     print("  path renames in twins: %d   no-twin (name and prefix unknown): %d"
           % (len(rep["renames"]), len(rep["skipped_no_twin"])))
     for k, v in rep["checks"].items():
@@ -458,7 +522,7 @@ def verify(src_data, out_data, rep, replaced, nm_of):
                 ok_same += 1
             elif nm not in replaced:
                 diff.append(nm or "%08x" % e["hash"])
-    res["stock entries kept byte-identical (all locales)"] = "%d/%d; replaced by dispatchers: %s" % (
+    res["stock entries kept byte-identical (all locales)"] = "%d/%d; changed on purpose: %s" % (
         ok_same, ok_all, sorted(replaced))
     res["unexpected stock changes"] = diff or "none"
     # service/ and app.json byte-identical
@@ -483,6 +547,8 @@ def verify(src_data, out_data, rep, replaced, nm_of):
             ok = prc_tool.bkdr131(t + ".pld") in H
         elif t.endswith(".png"):
             ok = prc_tool.bkdr131(t) in H
+        elif t.startswith("/modules/"):
+            ok = prc_tool.bkdr131(t[1:] + ".js") in H
         else:
             continue
         if not ok:

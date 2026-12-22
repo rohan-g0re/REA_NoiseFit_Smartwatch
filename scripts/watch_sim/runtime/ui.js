@@ -528,6 +528,10 @@
     callHook(S.appInst, 'onExit', [], 'App');
     S.running = false;
     S.appLaunched = false;
+    // lazy snapshot runs: the next launch runs app.js again, while the require() cache (S.cache) lives on -- the
+    // watch re-ran app.js on every launch ("js run fail: app.js" x27) and kept a module's first result across
+    // launches (Sport theme v1 stayed dark after the flag went to 0) [C/I 2026-12-21 system.log]
+    if (S.snapFiles.hasOwnProperty('app')) { S.appDef = null; }
   };
   function parseUri(uri) {
     var m = /^app:\/\/([^#]+)#(.+)$/.exec(String(uri || ''));
@@ -612,7 +616,13 @@
       S.appDef = null;
       S.guard('load app.js', function () { S.exec('app', true); }, null, []);
     } else if (!S.appDef && S.snapFiles.hasOwnProperty('app')) {
-      S.guard('load app.js', function () { S.loadSnap('app'); }, null, []);
+      var ran = false;
+      S.guard('load app.js', function () { S.loadSnap('app'); ran = true; }, null, []);
+      if (!ran) {                               // the watch logs "js run fail: app.js" and opens nothing [C]
+        S.appDef = null;
+        S.log('app', { op: 'launch failed', why: 'js run fail: app.js' });
+        return false;
+      }
     }
     if (!S.appDef && !S.defs.hasOwnProperty('app') && !S.snapFiles.hasOwnProperty('app')) {
       throw new Error('watch_sim: app.js missing');
@@ -627,7 +637,7 @@
   };
   S.launch = function (opts) {
     var first;
-    if (!S.appLaunched || !S.running) { S.launchApp(opts); }
+    if ((!S.appLaunched || !S.running) && S.launchApp(opts) === false) { return; }
     first = S.appInst.page || S.cfg.firstPage || 'pages/main/main';
     S.loadPage(first, undefined);
     callHook(S.appInst, 'onShow', [opts || {}], 'App');

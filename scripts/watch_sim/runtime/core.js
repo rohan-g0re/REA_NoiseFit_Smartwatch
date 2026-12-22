@@ -439,7 +439,7 @@ var __sim = (function (G) {
   };
   S.loadSnap = function (key) {
     var f = S.snapFiles[key], name = key.replace(/^lib:/, ''), m = { exports: {}, id: name },
-        saveM = G.module, saveR = G.require, saveL = S.loading;
+        saveM = G.module, saveR = G.require, saveL = S.loading, ret;
     if (f.kind !== 'page' && f.kind !== 'app') {
       if (S.cache.hasOwnProperty(key)) { return S.cache[key]; }
       S.cache[key] = m;                               // before running: a require cycle gets the partial module
@@ -449,12 +449,19 @@ var __sim = (function (G) {
     S.loading = { name: name, kind: f.kind };
     if (S.cfg.traceSnapshots) { S.log('snapshot', { op: 'run', name: name, kind: f.kind, lazy: true }); }
     try {
-      G.simLoadSnapshot(f.path);
+      ret = G.simLoadSnapshot(f.path);
     } finally {
       m = G.module;
       G.module = saveM;
       G.require = saveR;
       S.loading = saveL;
+    }
+    // the firmware's require() rejects a file whose top level does not return an object: the watch logged
+    // "TypeError: Module invalid: /modulem/app" for a copy of app.js (its IIFE returns undefined) required as a
+    // module [C 2026-12-21 system.log]; every stock module ends `return module.exports` [C, all 260 snapshots]
+    if (f.kind === 'module' && (ret === null || (typeof ret !== 'object' && typeof ret !== 'function'))) {
+      delete S.cache[key];
+      throw new TypeError('Module invalid: /' + name);
     }
     if (f.kind !== 'page' && f.kind !== 'app') { S.cache[key] = m; }
     if (f.kind === 'lib' && S.libInit.hasOwnProperty(name)) { S.guard('libInit ' + name, S.libInit[name], null, [m.exports]); }
