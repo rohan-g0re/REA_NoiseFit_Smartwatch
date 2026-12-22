@@ -171,28 +171,35 @@ mono app may not show the launcher's in-workout state if pages and service disag
 entries with the same name: the copy shares `strings.bin` `app_name`. Renaming it is possible with
 `prc_tool.build_strings`, but not done. Phone-GPS workouts are only safe in skin mode [I].
 
-## 7. Installed in place (2026-12-21, owner-approved)
+## 7. Installed in place (2026-12-21, owner-approved; v2 live since 23:19)
 
 Full backup first: `scripts/watch_backup.py` -> branch `watch-dump`, `watch-dump/full-2026-12-21/` (613 files).
-`/system` is its own partition (statfs: 2048 B blocks, 32664 total, 12819 free = 26 MB before) and is writable over
-the normal file service; a write/read/remove test on Calculator left nothing behind.
+`/system` is its own partition (statfs: 2048 B blocks, 32664 total) and is writable over the normal file service.
 
-| File | Now | sha1 | Stock kept |
-|---|---|---|---|
-| `/system/apps/com.realthread.Sport/app.prc` | themed build (`scripts/sport_theme.py`), 8,306,944 B | `9b8d67ec…` | laptop only (`watch-dump/.../com.realthread.Sport/app.prc`, `df345391…`); the push's remove of the old file worked |
-| `/system/apps/com.realthread.Settings/app.prc` | inline Preferences switch (`scripts/settings_toggle.py`), 2,511,828 B | `b7210bdf…` | **on the watch** as `app.prc.stock` (`d0b3512f…`), and on the laptop |
+| File | Now | Previous kept on the watch |
+|---|---|---|
+| `/system/apps/com.realthread.Sport/app.prc` | v2 themed build (`scripts/sport_theme.py`), 8,294,144 B, sha1 `6544a643…` | `app.prc.prev` = stock (`df345391…`) |
+| `/system/apps/com.realthread.Settings/app.prc` | inline switch v2, systemStorage only (`scripts/settings_toggle.py`, `inline/`), 2,511,640 B, sha1 `53d6943c…` | `app.prc.prev` = inline v1 (`b7210bdf…`, also wrote dcm); `app.prc.stock` = stock (`d0b3512f…`) |
 
-Settings' file could not be removed (its service holds it open: rename -17 after a failed remove), but renaming the
-open file aside worked: `watch_sysops.py swap DIR` = `app.prc -> app.prc.stock`, `app.prc.cache -> app.prc`.
-`com.example.Sport.mono` was uninstalled. Flag: `sports.darkMode` (systemStorage, and dcm pool `sports`), 1 = dark.
+Flag: `sports.darkMode` in systemStorage, 1 = dark (left at 1 after the tests). Both installed with
+`scripts/watch_resput.py ... --activate`, read back byte for byte before the switch, then the watch restarted.
+Checked after the restart: `app://com.realthread.Sport` launched with the flag at 1, then at 0, then at 1 again; no
+JavaScript error in `/logs/system.log` (v1 had logged "Module invalid" x27). The colours were not seen by anyone yet.
 
-Rollback (laptop paired, `MSYS_NO_PATHCONV=1` in Git Bash):
+What went wrong on the way, and the fix:
+* A BLE drop in the middle of a write leaves the filesystem wedged: later /system writes land as 0 bytes, and
+  `user_app_install` hangs. Only a watch restart clears it.
+* `scripts/watch_resput.py` handles that. It writes REMOTE.part without TRUNC or exception_cleanup, resumes at the
+  size the watch reports, and probes /system after every reconnect. If the probe finds the filesystem wedged, it
+  restarts the watch itself through `samples/restart_helper` (com.example.restart: its onLaunch calls
+  `require('system.power').rebootSync`, installed from /user with launch=1). It ran at ~19 KB/s, against ~1.7 KB/s
+  for `watch_sysops.py put/replace`. The helper was uninstalled afterwards; reinstall it with resput when needed.
+* App URIs for `app_launch` are `app://<id>` (a bare id or a /system path logs "uri invalid").
+
+Rollback (laptop paired, `MSYS_NO_PATHCONV=1` in Git Bash). A running app holds its file open, so rename, don't remove:
 ```
-python scripts/watch_sysops.py rm   /system/apps/com.realthread.Settings/app.prc.cache     # if a stale one exists
-# Settings: rename the stock copy back (one step, no upload)
-python scripts/watch_sysops.py put  <stock Settings app.prc> /system/apps/com.realthread.Settings/app.prc.cache d0b3512fcd724f9b840a84c4364914d5eb89a314  # if app.prc.stock is gone
-python scripts/watch_sysops.py swap /system/apps/com.realthread.Settings     # (put a copy at app.prc.cache first)
-# Sport: push stock back (~12 min at ~12 KB/s)
-python scripts/watch_sysops.py put  watch-dump/system/apps/com.realthread.Sport/app.prc /system/apps/com.realthread.Sport/app.prc df345391820a7ae72852da330e3c2ea067bb1cbc
+python scripts/watch_sysops.py mv /system/apps/com.realthread.Sport/app.prc /system/apps/com.realthread.Sport/app.prc.themed
+python scripts/watch_sysops.py mv /system/apps/com.realthread.Sport/app.prc.prev /system/apps/com.realthread.Sport/app.prc
+# same two steps for Settings with app.prc.stock; then restart the watch
 ```
 A factory reset does NOT undo these (it wipes /user, not /system).

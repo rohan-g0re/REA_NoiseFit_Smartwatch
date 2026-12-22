@@ -3,7 +3,13 @@ Session directly. Commands:
   statfs PATH...                 free space
   rwtest                         write/read/remove /system/apps/com.realthread.Calculator/rw_test.txt
   put LOCAL REMOTE EXPECT_SHA1   write file, then read back whole file and compare sha1
-  sha1 REMOTE                    read back + sha1
+  sha1 REMOTE...                 read back + sha1
+  swap DIR                       app.prc -> app.prc.stock, app.prc.cache -> app.prc (rollback on failure)
+  replace LOCAL REMOTE SHA1      stage REMOTE.new, verify sha1, REMOTE -> REMOTE.prev, .new -> REMOTE
+  mv OLD NEW | rm PATH... | exists PATH...
+If rwtest reports remote_size 0 (writes silently dropped) after a link drop mid-write, /system is wedged (/user still
+writes) until the watch restarts. For big files use scripts/watch_resput.py instead: resumable, ~10x faster, and it
+restarts the watch itself through samples/restart_helper when it finds the filesystem wedged.
 """
 import asyncio, hashlib, sys, os
 from types import SimpleNamespace
@@ -80,6 +86,31 @@ async def main():
                 print("rollback stock->cur:", await sess.rename(stock, cur), flush=True)
             for q in (cur, stock, cache):
                 print(q, "exists:", await sess.access(q), flush=True)
+        elif cmd == "replace":   # replace LOCAL REMOTE SHA1: stage REMOTE.new, verify, REMOTE->REMOTE.prev, .new->REMOTE
+            local, remote, want = sys.argv[2], sys.argv[3], sys.argv[4]
+            data = open(local, "rb").read()
+            assert hashlib.sha1(data).hexdigest() == want, "local sha1 mismatch"
+            new, prev = remote + ".new", remote + ".prev"
+            for q in (new, new + ".cache"):
+                if await sess.access(q):
+                    print("rm stale", q, await sess.remove(q), flush=True)
+            res = await sess.write_file(new, data, progress=prog)
+            print("\nstaged:", res, flush=True)
+            got = await readsha(sess, new)
+            print("staged sha1:", got, flush=True)
+            if got[0] != want:
+                print("STAGED MISMATCH - not activating", flush=True); return
+            if await sess.access(prev):
+                print("rm old prev", prev, await sess.remove(prev), flush=True)
+            r1 = await sess.rename(remote, prev); print("rename cur->prev:", r1, flush=True)
+            if r1 != 0:
+                print("ABORT: current not renamed", flush=True); return
+            r2 = await sess.rename(new, remote); print("rename new->cur:", r2, flush=True)
+            if r2 != 0:
+                print("rollback prev->cur:", await sess.rename(prev, remote), flush=True); return
+            print("ACTIVE sha1:", await readsha(sess, remote), flush=True)
+        elif cmd == "mv":
+            print("rename", sys.argv[2], "->", sys.argv[3], await sess.rename(sys.argv[2], sys.argv[3]), flush=True)
         elif cmd == "rm":
             for q in sys.argv[2:]:
                 print("remove", q, await sess.remove(q), flush=True)
@@ -93,4 +124,5 @@ async def main():
             pass
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

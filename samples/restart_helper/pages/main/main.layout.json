@@ -1,0 +1,12 @@
+{
+  "_doc": "Source of pages/main/main.pld (build: python -I scripts/pld_tool.py build THIS OUT.pld). Format: docs/watch-app-api.md 5.",
+  "type": "page",
+  "id": "main",
+  "attrs": {"bindtouch": "onPageTouch"},
+  "props": {"bg": "#ff000000", "rect": [0, 0, 410, 502]},
+  "children": [
+    {"type": "label", "id": "lbl_42",
+     "props": {"bg": "#00d4d0c8", "color": "#ffffffff", "font": {"size": 44, "path": "/system/fonts/defaultFont"},
+               "align": "center", "rect": [0, 191, 410, 120], "text": "Restarting"}}
+  ]
+}

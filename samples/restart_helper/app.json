@@ -1,0 +1,13 @@
+{
+  "id": "com.example.restart",
+  "name": "app_name",
+  "author": "rohan",
+  "vendor": "rohan",
+  "version": "v1.0.0",
+  "tag": ["Restart"],
+  "apiLevel": {
+    "min": "2",
+    "target": "2"
+  },
+  "icon": "restart_l.png"
+}
