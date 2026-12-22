@@ -292,10 +292,13 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle, label="empty")
     sd = last_setdata(ev)
     h.check("empty: subscribeMsg reciver == 'com.claude.usage'", final(ev, "SUBSCRIBE") == "com.claude.usage")
-    h.check("empty: 'Waiting for PC' shown", sd.get("lbl_wait", {}).get("value") == "Waiting for PC"
-            and sd["lbl_wait"].get("visible") is True)
-    h.check("empty: data widgets hidden, chat bubble shown",
-            all(sd.get(i, {}).get("hide") for i in ("lbl_big", "lbl_big3", "lbl_v1", "btn_week", "lbl_footer"))
+    h.check("empty: phone hint shown ('No usage yet' / 'iPhone: run Claude Usage (phone)'), no PC wording",
+            sd.get("lbl_wait", {}).get("value") == "No usage yet" and sd["lbl_wait"].get("visible") is True
+            and sd.get("lbl_wait2", {}).get("value") == "iPhone: run Claude Usage (phone)"
+            and "PC" not in json.dumps([sd.get("lbl_wait"), sd.get("lbl_wait2")]))
+    h.check("empty: big number is a dim '--', other data widgets hidden, chat bubble shown",
+            sd.get("lbl_big", {}).get("value") == "--" and sd["lbl_big"].get("visible") is True
+            and all(sd.get(i, {}).get("hide") for i in ("lbl_big3", "lbl_pct", "lbl_v1", "btn_week", "lbl_footer"))
             and sd.get("img_chat", {}).get("visible") is True and sd.get("btn_chat", {}).get("visible") is True)
     h.check("empty: 60 s ticker started in onShow", final(ev, "SETINTERVAL") == 60000)
     h.check("empty: nothing written to storage", final(ev, "STORE") == {} and rc == 0)
@@ -1460,7 +1463,7 @@ MODS.bluetooth = {
     # main CHAT entry
     rc, ev = h.run(cu, lifecycle + "P.onChatTap({type: 'tap'});\n", label="mainchat")
     sd = last_setdata(ev)
-    h.check("main: chat bubble shown even while waiting for PC; tap -> navigateTo pages/chat/chat",
+    h.check("main: chat bubble shown even in the empty state; tap -> navigateTo pages/chat/chat",
             sd.get("img_chat", {}).get("visible") is True and sd.get("btn_chat", {}).get("visible") is True
             and [v for t, v in ev if t == "NAV"] == [{"url": "pages/chat/chat"}])
     rc, ev = h.run(cu, lifecycle + "runTimeouts();\nnotify(%s);\nOUT('PR', P.notifResult);\nnotify(%s);\n"

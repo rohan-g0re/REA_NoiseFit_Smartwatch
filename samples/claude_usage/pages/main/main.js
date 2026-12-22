@@ -30,6 +30,9 @@
   var C_SECONDARY = 0xff8e8e8e;
   var C_DIM = 0xff6a6a6a;
   var C_AMBER = 0xffe0a040;
+  var C_EMPTY = 0xff4a4a4a;               // the empty state's '--'
+  var EMPTY_1 = 'No usage yet';
+  var EMPTY_2 = 'iPhone: run Claude Usage (phone)';
   var FRESH_S = 20 * 60;
   var STALE_S = 2 * 3600;
   var DAYS_URL = 'pages/days/days';
@@ -120,9 +123,13 @@
     var out = {}, i, p, w, age, now, clockOk, d, late, stale, compact, pct, big, col, rt, foot;
     out.img_chat = show({}); out.btn_chat = show({});    // chat entry: always available
     if (!rec) {
+      // empty state (fresh install / after a factory reset): the big number as a dim '--', the ledger rows replaced
+      // by two hint lines naming the phone feed (docs/ios-usage-shortcut.md: the iPhone shortcut 'Claude Usage
+      // (phone)' posts the line this app parses from the mirrored notification; the PC push still works too)
       for (i = 0; i < DATA_IDS.length; i++) { out[DATA_IDS[i]] = { hide: true }; }
-      out.lbl_wait = { visible: true, value: 'Waiting for PC' };
-      out.lbl_wait2 = { visible: true, value: 'run push_usage_watch.py' };
+      out.lbl_big = show({ value: DASH, foreground: C_EMPTY });
+      out.lbl_wait = { visible: true, value: EMPTY_1 };
+      out.lbl_wait2 = { visible: true, value: EMPTY_2 };
       return out;
     }
     p = rec.p; w = p.week;

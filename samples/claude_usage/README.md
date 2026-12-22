@@ -6,7 +6,9 @@ one in `systemStorage`, and draws the dark 410x502 dashboard of `docs/claude-app
 today-tokens number, three tiles (sessions / 7 days / month or cost), a weekly-limit row ("WEEK 42%" + bar, optional
 "5h 12%" session line), 7 week bars with weekday initials, and a "updated Xm ago · model" footer. Tapping the week
 area opens a 7-day list (`pages/days`), and tapping a day opens its detail (`pages/dayDetail`); see Pages and
-navigation below. Before anything was ever received it shows "Waiting for PC".
+navigation below. Before anything was ever received (fresh install, factory reset) it shows a dim `--` with
+"No usage yet" / "iPhone: run Claude Usage (phone)" (the laptop-free feed: `docs/ios-usage-shortcut.md`; the app also
+parses that shortcut's notification line, see `modules/usageStore.js` `RE_COMPACT`).
 
 ES5.1 only (var/function; no let/const/arrow/class/template strings). Every native call and every `JSON.parse` is
 inside try/catch; missing payload fields render as `--`.
@@ -43,7 +45,10 @@ Percentages are rounded and clamped to 0..100 on the watch; null/absent -> `--`.
 ### Widget ids (what `setData` addresses)
 Look (2026-12 restyle, owner's picks from the round-3 mockups): home = C5 "ledger" with the V5 chat bubble, week = V4,
 day = G4 starburst, chat = V4 with the G4 mic ring, message = V5 without the trailing icon. Static glyphs are Pillow
-PNGs made by `tools/make_art.py` (also writes `pages/dayDetail/dayDetail.layout.json`); all dynamic text is Gilroy
+PNGs made by `tools/make_art.py` (also writes `pages/dayDetail/dayDetail.layout.json`): drawn at 8x, box-filtered to the
+exact on-screen size, one colour + coverage alpha. `scripts/app_build.py` converts every non-icon PNG to stock-style
+PGF fmt 6 (8-bit index + premultiplied B,G,R,A palette, LZ4) at build time: shipped as straight-alpha PNG with a
+LANCZOS fringe, the chat bubble drew blocky on the real watch (2026-12-21). All dynamic text is Gilroy
 (`defaultFont` / `Gilroy-Bold.ttf`). Accent #DA7353, primary #F0EDE8. Every view sets `visible`/`hide` on every widget
 it owns (the layout "hidden" prop is unverified).
 
@@ -52,7 +57,8 @@ it owns (the layout "hidden" prop is unverified).
 ledger rows `lbl_k1` "Resets" + `lbl_v1` (`week.resets_txt`, else `week.resets` as local `Thu 09:00`, else `--`),
 `lbl_k2` "Week" + `lbl_v2` "7 days" + `img_go` (chevron); `img_chat` (bubble) + `btn_chat` (`onChatTap`, always
 shown); `lbl_footer` (dim: `updated 3m ago`, `phone 5m ago`, `PC offline - 2h ago`, `+ ' - update app'` for v > 1;
-amber when late); `lbl_wait` / `lbl_wait2` (empty storage); `btn_week` (`onWeekTap`, over number + ledger).
+amber when late); `lbl_wait` / `lbl_wait2` (empty storage: "No usage yet" / "iPhone: run Claude Usage (phone)" at the
+ledger rows, `lbl_big` = dim `--`); `btn_week` (`onWeekTap`, over number + ledger).
 
 `pages/days` (week): `img_spark`, `img_title` ("Week" serif, static image), `lbl_total` (`week.tok`, `--` for a phone
 partial), per row i (y centre 170 + 45 i): `lbl_wd_i` / `lbl_dd_i` (today in accent), `trk_i` (grey track 166x20 at
@@ -287,7 +293,8 @@ python -I samples/claude_usage/tools/make_icon.py                               
 | `pages/main/main.layout.json` | `pages/main/main.pld` | `pld_tool.build_pld_from_json(path) -> bytes` |
 | `values/strings.json` | `values/strings.bin` | `prc_tool.build_strings(json.load(f)) -> bytes` (djb2-xor key table, docs/watch-app-api.md §8) |
 | `values/fonts.xml` | `values/fonts.xml` | bytes verbatim |
-| `images/claude_l.png` (app.json `icon`), `images/claude_s.png` | same names | bytes verbatim (100x100 / 36x36 RGBA PNG from `tools/make_icon.py`; until 2026-11-01 the icon was the generated `usage_l.png` = `pld_tool.icon_png("usage")`, which rendered on the watch). Generic rule: if `images/<icon>` exists in the sample dir use that file, else `icon_png(<last dot-part of app id>)` |
+| other `images/*.png` | same names | PGF fmt 6 (fmt 1 if > 256 colours) via `app_build.convert_pngs`; `--keep-png` = old verbatim behaviour |
+| `images/claude_l.png` (app.json `icon`), `images/claude_s.png` | same names | icon: bytes verbatim; `claude_s.png`: PGF like the rest (100x100 / 36x36 RGBA PNG from `tools/make_icon.py`; until 2026-11-01 the icon was the generated `usage_l.png` = `pld_tool.icon_png("usage")`, which rendered on the watch). Generic rule: if `images/<icon>` exists in the sample dir use that file, else `icon_png(<last dot-part of app id>)` |
 | `README.md`, `test_harness.py`, `out/`, `*.layout.json`, `strings.json` | — | not packaged |
 
 Generic rule that covers both samples: every `*.js` → snapshot at the same relative path; every `X.layout.json` →
@@ -315,7 +322,7 @@ Note: `.gitignore` covers `samples/claude_app/out/` only; `samples/claude_usage/
   sendMsg throwing; local run: `wsl python3 -I samples/claude_usage/test_harness.py --jerry-bin
   /home/user/jerry17s/build32/bin`, since the jerry binaries are Linux builds). It runs the real snapshots in the
   vendored `jerry` with stubs for `App/Page/require/pm/app/systemStorage/setInterval` and a pinned clock:
-  empty storage → `Waiting for PC` + data widgets hidden + subscription `reciver:'com.claude.usage'`; delivering the
+  empty storage → `No usage yet` hint + dim `--` + other data widgets hidden + subscription `reciver:'com.claude.usage'`; delivering the
   wire text → storage `claude.usage.last` = `{rx, p}` with `p` identical to the payload, `lbl_big "154M"`, tiles
   `1 / 1.3B / 4.4B`, footer `updated 2m ago - fable-5.1`, bar heights `[2,2,63,70,2,5,19]`, initials `M..S`;
   relaunch from storage alone → same screen (late, amber footer); ticker → age text advances; design §6 fixtures

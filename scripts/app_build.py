@@ -37,8 +37,13 @@ Source tree -> container entries (layout convention: docs/prc-format.md 9, docs/
                                  [C fields: watch-app-api.md 6; I which are mandatory].
     images/<icon> missing     -> generated: pld_tool.icon_png(<last dot-part of id>) (agent E's build contract,
                                  samples/claude_usage/README.md "Build contract"); --no-gen-icon makes it an error.
-    everything else           -> verbatim (images/*.png [PNG accepted as-is: I, Calculator has one PNG entry],
-                                 values/fonts.xml, prebuilt .pld, values/strings.bin).
+    *.png with PNG bytes      -> PGF under the same name (convert_pngs / rgba_to_pgf): fmt 6 = 8-bit index +
+                                 premultiplied B,G,R,A palette when <= 256 colours (the stock encoding of antialiased
+                                 icons), else fmt 1 = 32-bit premultiplied B,G,R,A; LZ4 block when smaller [C format
+                                 prc-format.md 7.1].  Exception: the app.json icon stays PNG (rendered on the watch
+                                 [C]).  --keep-png ships every PNG verbatim (old behaviour, straight alpha: the
+                                 antialias fringe of glyphs drew blocky on the watch, 2026-12-21).
+    everything else           -> verbatim (values/fonts.xml, prebuilt .pld, values/strings.bin, PGF payloads).
     locale overrides          -> '@<loc>/<path>', 'values-<loc>/<file>' or 'locales/<loc>/<path>' stored as that
                                  locale's own blob (like Calculator's en-US/th-TH values/*) [C prc-format.md 3].
     skipped                   -> out/ test/ tests/ tools/ dot-dirs, *.md *.py *.sh *.ps1 *.prc *.zip, _manifest.json,
@@ -345,7 +350,140 @@ def package(manifest, tree, locales=LOCALES) -> bytes:
     return prc_tool.build_prc(files, locales, per)
 
 
-def build(src, out=None, jerry=None, want_bin=False, no_compiler=False, gen_icon=True) -> dict:
+# ------------------------------------------------------------------------------------------------ PNG -> PGF
+# Why (2026-12-21): images used to ship as the source PNG bytes.  Stock apps never draw a PNG: every image they use is
+# PGF, and small antialiased icons are fmt 6 (8-bit index + PREMULTIPLIED B,G,R,A palette, mostly LZ4) [C survey of
+# Settings/Sport/launcher/Alarm/Calculator/Timer/Weather/StopWatch, docs/prc-format.md 7.1].  Our straight-alpha PNG
+# glyphs (com.claude.usage chat bubble, sparks, chevrons) came out blocky on the real watch: the faint antialias
+# fringe was drawn as solid pixels [owner report; mechanism I: PNG pixels blended as if premultiplied, or alpha cut].
+# Converting at build time puts every glyph in the stock, premultiplied encoding (same encoder shape as
+# scripts/face_build.image_to_pgf, whose fmt-6 faces render correctly on the watch [C owner photos 2026-12-06]).
+def lz4_block_compress(src) -> bytes:
+    """Greedy LZ4 *block* encoder (no frame), stdlib only; same algorithm as scripts/exercise_mono.py (accepted by
+    python-lz4 there).  Honours the end-of-block rules: last 5 bytes are literals, no match starts in the last 12."""
+    src = bytes(src)
+    n = len(src)
+    out = bytearray()
+    table = {}
+    anchor = i = 0
+    mflimit = n - 12
+    last_lit = n - 5
+
+    def emit(lit, off=0, ml=0):
+        ll = len(lit)
+        tok_m = (15 if ml - 4 >= 15 else ml - 4) if off else 0
+        out.append(((15 if ll >= 15 else ll) << 4) | tok_m)
+        if ll >= 15:
+            r = ll - 15
+            while r >= 255:
+                out.append(255)
+                r -= 255
+            out.append(r)
+        out.extend(lit)
+        if off:
+            out.extend(struct.pack("<H", off))
+            if ml - 4 >= 15:
+                r = ml - 4 - 15
+                while r >= 255:
+                    out.append(255)
+                    r -= 255
+                out.append(r)
+
+    while i < mflimit:
+        key = src[i:i + 4]
+        cand = table.get(key)
+        table[key] = i
+        if cand is not None and i - cand <= 0xFFFF:
+            ml = 4
+            maxml = last_lit - i
+            while ml < maxml and src[cand + ml] == src[i + ml]:
+                ml += 1
+            emit(src[anchor:i], i - cand, ml)
+            j = i + ml - 2
+            if j < mflimit:
+                table[src[j:j + 4]] = j
+            i += ml
+            anchor = i
+        else:
+            i += 1
+    emit(src[anchor:])
+    return bytes(out)
+
+
+def _premul(r, g, b, a):
+    if a == 0:
+        return (0, 0, 0, 0)
+    return ((b * a + 127) // 255, (g * a + 127) // 255, (r * a + 127) // 255, a)      # B,G,R,A premultiplied
+
+
+def rgba_to_pgf(w: int, h: int, rgba: bytes, lz4=True) -> tuple[bytes, int]:
+    """Straight RGBA (rows top-down) -> (PGF bytes, fmt).  <= 256 distinct premultiplied colours: fmt 6 (8-bit index
+    + premultiplied B,G,R,A palette, exact, the stock encoding for antialiased icons); otherwise fmt 1 (32-bit
+    premultiplied B,G,R,A, lossless).  stride = align16(w) * bytes-per-pixel; LZ4 block when it is smaller."""
+    px = [_premul(*rgba[i:i + 4]) for i in range(0, w * h * 4, 4)]
+    index = {}
+    for c in px:
+        if c not in index:
+            index[c] = len(index)
+            if len(index) > 256:
+                break
+    a16 = (w + 15) // 16 * 16
+    if len(index) <= 256:
+        fmt, stride, ncol = 6, a16, len(index)
+        rows = bytearray()
+        for y in range(h):
+            rows += bytes(index[c] for c in px[y * w:(y + 1) * w]) + bytes(stride - w)
+        raw = bytes(rows) + b"".join(bytes(c) for c in index)
+    else:
+        fmt, stride, ncol = 1, a16 * 4, 0
+        rows = bytearray()
+        for y in range(h):
+            for c in px[y * w:(y + 1) * w]:
+                rows += bytes(c)
+            rows += bytes(stride - w * 4)
+        raw = bytes(rows)
+    comp = lz4_block_compress(raw) if lz4 else None
+    if comp is not None and pld_tool is not None and pld_tool.lz4_block_decompress(comp, len(raw)) != raw:
+        raise BuildError("lz4 encoder round trip failed")
+    use = comp is not None and len(comp) + 4 < len(raw)
+    head = b"PGF\0" + bytes(16) + struct.pack("<II", 1, 28)
+    head += struct.pack("<HHHBB", w, h, stride, fmt, 1 if use else 0)
+    if fmt == 6:
+        head += struct.pack("<H", ncol)
+    head += struct.pack("<I", len(raw))
+    if use:
+        return head + struct.pack("<I", len(comp)) + comp, fmt
+    return head + raw, fmt
+
+
+def convert_pngs(manifest, tree) -> list:
+    """In place: every PNG-payload entry *.png except the launcher icon (app.json 'icon', which the installer copies
+    out next to app.prc and which renders as PNG [C]) becomes a PGF under the SAME name (stock apps also name PGF
+    payloads *.png [C prc-format.md 7]).  Needs pld_tool.png_decode (8-bit RGB/RGBA); anything else is kept as PNG
+    with a note.  -> list of note strings."""
+    notes = []
+    icon = manifest.get("icon") if isinstance(manifest, dict) else None
+    skip = {f"images/{icon}", icon} if icon else set()
+    for loc, files in tree.items():
+        for path in sorted(files):
+            data = files[path]
+            if not path.lower().endswith(".png") or data[:8] != b"\x89PNG\r\n\x1a\n" or path in skip:
+                continue
+            if pld_tool is None:
+                notes.append(f"{loc}/{path}: kept PNG (pld_tool not importable)")
+                continue
+            try:
+                w, h, rgba = pld_tool.png_decode(bytes(data))
+            except Exception as e:
+                notes.append(f"{loc}/{path}: kept PNG ({e})")
+                continue
+            pgf, fmt = rgba_to_pgf(w, h, rgba)
+            files[path] = pgf
+            notes.append(f"{loc}/{path}: PNG {len(data)} B -> PGF fmt {fmt} {w}x{h} {len(pgf)} B")
+    return notes
+
+
+def build(src, out=None, jerry=None, want_bin=False, no_compiler=False, gen_icon=True, png_to_pgf=True) -> dict:
     src = Path(src)
     single = None
     if out:
@@ -358,6 +496,7 @@ def build(src, out=None, jerry=None, want_bin=False, no_compiler=False, gen_icon
         out_dir = src / "out"
     binary = None if no_compiler else find_jerry_snapshot(jerry)
     manifest, tree, notes = collect(src, out_dir, binary, gen_icon)
+    notes["pgf"] = convert_pngs(manifest, tree) if png_to_pgf else []
     app_src = (src / "app.js").read_bytes() if (src / "app.js").is_file() else None
     errs = validate(manifest, tree, app_src if app_src and app_src[:4] != b"JRRY" else None)
     if errs:
@@ -413,6 +552,27 @@ def _tiny_png():
             chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+def _png(w, h, rgba):
+    """SELFTEST helper: 8-bit RGBA PNG from straight RGBA bytes."""
+    import zlib
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    raw = b"".join(b"\0" + bytes(rgba[y * w * 4:(y + 1) * w * 4]) for y in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def _pgf_to_premul(b):
+    """SELFTEST helper: PGF fmt 1/6 -> list of premultiplied (B,G,R,A) per pixel."""
+    info, raw = pld_tool.pgf_decode(b)
+    w, h, st = info["w"], info["h"], info["stride"]
+    if info["fmt"] == 6:
+        pal = raw[st * h:]
+        return [tuple(pal[raw[y * st + x] * 4:raw[y * st + x] * 4 + 4]) for y in range(h) for x in range(w)]
+    return [tuple(raw[y * st + x * 4:y * st + x * 4 + 4]) for y in range(h) for x in range(w)]
+
+
 def read_prc(data):
     """{locale: {hash: bytes}} via prc_tool.parse_prc."""
     info = prc_tool.parse_prc(data)
@@ -458,6 +618,11 @@ def selftest() -> int:
             else:
                 (src / "pages/main/main.pld").write_bytes(b"PLB\0\0\0\x01\0" + b"\0" * 24)
             (src / "images/selftest_l.png").write_bytes(_tiny_png())
+            # an antialiased one-colour glyph (alpha ramp, straight colour) and a > 256-colour image
+            glyph = bytes(v for i in range(24 * 9) for v in (0xE6, 0xE6, 0xE6, (i * 37) % 256))
+            photo = bytes(v for i in range(40 * 20) for v in (i % 256, i // 256 * 60, 9, 255))
+            (src / "images/glyph.png").write_bytes(_png(24, 9, glyph))
+            (src / "images/photo.png").write_bytes(_png(40, 20, photo))
             (src / "values/fonts.xml").write_text('<?xml version="1.0"?><body/>\n')
             (src / "values/strings.json").write_text(json.dumps({"app_name": "Selftest"}))
             (src / "@th-TH/values/strings.json").write_text(json.dumps({"app_name": "Th"}))
@@ -473,7 +638,7 @@ def selftest() -> int:
             locs = read_prc(prc)
             check("parse_prc: 3 locales default/en-US/th-TH", list(locs) == list(LOCALES), str(list(locs)))
             names = ["app.json", "app.js", "pages/main/main.js", "pages/main/main.pld", "images/selftest_l.png",
-                     "values/fonts.xml", "values/strings.bin"]
+                     "images/glyph.png", "images/photo.png", "values/fonts.xml", "values/strings.bin"]
             for loc, ents in locs.items():
                 check(f"[{loc}] entries == expected names", set(ents) == {H(n) for n in names},
                       f"{len(ents)} entries")
@@ -487,6 +652,22 @@ def selftest() -> int:
             check("th-TH override only in th-TH", prc_tool.parse_strings(locs["th-TH"][H("values/strings.bin")])[0][1]
                   == "Th" and locs["en-US"][H("values/strings.bin")] == d[H("values/strings.bin")])
             check("test/ and README excluded", H("test/skip.js") not in d and H("README.md") not in d)
+            check("app.json icon kept as PNG", d[H("images/selftest_l.png")] == _tiny_png())
+            if pld_tool is not None:
+                g, ph = d[H("images/glyph.png")], d[H("images/photo.png")]
+                gi, pi = pld_tool.pgf_decode(g)[0], pld_tool.pgf_decode(ph)[0]
+                want_g = [_premul(*glyph[i:i + 4]) for i in range(0, len(glyph), 4)]
+                want_p = [_premul(*photo[i:i + 4]) for i in range(0, len(photo), 4)]
+                check("AA glyph PNG -> PGF fmt 6, stride 32, premultiplied palette, pixel-exact",
+                      g[:4] == b"PGF\0" and (gi["fmt"], gi["w"], gi["h"], gi["stride"]) == (6, 24, 9, 32)
+                      and _pgf_to_premul(g) == want_g, str(gi))
+                check("> 256-colour PNG -> PGF fmt 1 (premultiplied B,G,R,A), pixel-exact",
+                      (pi["fmt"], pi["stride"], pi["lz4"]) == (1, 48 * 4, 1) and _pgf_to_premul(ph) == want_p, str(pi))
+                big = bytes(range(256)) * 64 + bytes(1000)
+                check("lz4 encoder round trip", pld_tool.lz4_block_decompress(lz4_block_compress(big), len(big)) == big)
+                r_keep = build(src, td / "keep", no_compiler=True, png_to_pgf=False)
+                dk = read_prc(Path(r_keep["outputs"][0]["path"]).read_bytes())["default"]
+                check("png_to_pgf=False (--keep-png) ships PNG bytes", dk[H("images/glyph.png")][:4] == b"\x89PNG")
             rep2 = build(src, td / "o2", no_compiler=True)
             check("deterministic", rep2["outputs"][0]["sha1"] == rep["outputs"][0]["sha1"])
             rep3 = build(src, td / "o3" / "x.prc", no_compiler=True, want_bin=True)
@@ -536,7 +717,7 @@ def selftest() -> int:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(up / bl["path"], dst)
                 with _hash_override({v: k for k, v in CALC_PLACEHOLDERS.items()}):
-                    r = build(tree_dir, td / "calc_out", no_compiler=True)
+                    r = build(tree_dir, td / "calc_out", no_compiler=True, png_to_pgf=False)
                 re_prc = Path(r["outputs"][0]["path"]).read_bytes()
                 check(f"Calculator repack via app_build (collect/validate/package) byte-exact "
                       f"({len(re_prc)} B, {len(r['notes']['precompiled'])} precompiled js)", re_prc == calc,
@@ -583,6 +764,8 @@ def main(argv=None) -> int:
     ap.add_argument("--bin", action="store_true", help="also write rank-3 <id>.bin (outer CR of app.json+icon+app.prc)")
     ap.add_argument("--no-gen-icon", action="store_true", help="fail instead of generating a missing images/<icon>")
     ap.add_argument("--no-compile", action="store_true", help="never run jerry-snapshot; use cached OUT/snap snapshots")
+    ap.add_argument("--keep-png", action="store_true",
+                    help="ship *.png images as PNG bytes (old behaviour); default converts them to stock-style PGF")
     ap.add_argument("--selftest", action="store_true", help="offline self-test (no watch, no compiler needed)")
     a = ap.parse_args(argv)
     if a.selftest:
@@ -591,7 +774,7 @@ def main(argv=None) -> int:
         ap.error("SRC_DIR required (or --selftest)")
     try:
         rep = build(a.src, a.out, a.jerry_snapshot, a.bin, no_compiler=a.no_compile,
-                    gen_icon=not a.no_gen_icon)
+                    gen_icon=not a.no_gen_icon, png_to_pgf=not a.keep_png)
     except BuildError as e:
         raise SystemExit(f"app_build: {e}")
     n = rep["notes"]
@@ -600,6 +783,13 @@ def main(argv=None) -> int:
           f"compiler {rep['compiler'] or '-'}")
     if n["icon"]:
         print(f"# {n['icon']}")
+    if n["pgf"]:
+        conv = [x for x in n["pgf"] if "kept PNG" not in x]
+        fmts = sorted({re.search(r"PGF (fmt \d)", x).group(1) for x in conv})
+        print(f"# images: {len(conv)} PNG -> PGF ({', '.join(fmts) or '-'}); app.json icon stays PNG")
+        for x in n["pgf"]:
+            if "kept PNG" in x:
+                print(f"#   {x}")
     for loc, ents in rep["entries"].items():
         print(f"#   [{loc}] {', '.join(ents)}")
     for o in rep["outputs"]:
