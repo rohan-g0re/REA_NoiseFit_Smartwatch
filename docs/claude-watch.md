@@ -118,7 +118,7 @@ Status:
 
 | Symptom | Check |
 |---|---|
-| Dashboard says "Waiting for PC" or stays old | Run **Claude Usage** by hand on the iPhone. Does a `Claude usage` banner appear on the phone? On the watch? Open the app once (this restarts the service after a reboot) |
+| Dashboard says "No usage yet" (older builds: "Waiting for PC") or stays old | Laptop-free path: the **Claude Usage (phone)** shortcut, see [ios-usage-shortcut.md](ios-usage-shortcut.md). Run it by hand on the iPhone. Does a `Claude usage` banner appear on the phone? On the watch? Open the app once (this restarts the service after a reboot) |
 | Banner on the phone, nothing on the watch | NoiseFit → Device → Notifications: App notifications ON, Other Apps selected; NoiseFit running in the background; watch connected in NoiseFit; Focus off |
 | Banner reaches the watch's message list but the dashboard doesn't change | The title must be exactly `Claude usage` and the body must contain the `Today … tok` and `7d … tok` lines. The gist may also not have changed (laptop off) |
 | Numbers stuck for hours | Laptop off or asleep, so the gist isn't updated. Check the `REA_Watch_publish_usage` task on the laptop |
