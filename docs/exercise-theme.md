@@ -170,3 +170,29 @@ Risks: the mono app may throw if a page relies on a `system.apps` URI of its own
 mono app may not show the launcher's in-workout state if pages and service disagree [?]. There will be two app-list
 entries with the same name: the copy shares `strings.bin` `app_name`. Renaming it is possible with
 `prc_tool.build_strings`, but not done. Phone-GPS workouts are only safe in skin mode [I].
+
+## 7. Installed in place (2026-12-21, owner-approved)
+
+Full backup first: `scripts/watch_backup.py` -> branch `watch-dump`, `watch-dump/full-2026-12-21/` (613 files).
+`/system` is its own partition (statfs: 2048 B blocks, 32664 total, 12819 free = 26 MB before) and is writable over
+the normal file service; a write/read/remove test on Calculator left nothing behind.
+
+| File | Now | sha1 | Stock kept |
+|---|---|---|---|
+| `/system/apps/com.realthread.Sport/app.prc` | themed build (`scripts/sport_theme.py`), 8,306,944 B | `9b8d67ec…` | laptop only (`watch-dump/.../com.realthread.Sport/app.prc`, `df345391…`); the push's remove of the old file worked |
+| `/system/apps/com.realthread.Settings/app.prc` | inline Preferences switch (`scripts/settings_toggle.py`), 2,511,828 B | `b7210bdf…` | **on the watch** as `app.prc.stock` (`d0b3512f…`), and on the laptop |
+
+Settings' file could not be removed (its service holds it open: rename -17 after a failed remove), but renaming the
+open file aside worked: `watch_sysops.py swap DIR` = `app.prc -> app.prc.stock`, `app.prc.cache -> app.prc`.
+`com.example.Sport.mono` was uninstalled. Flag: `sports.darkMode` (systemStorage, and dcm pool `sports`), 1 = dark.
+
+Rollback (laptop paired, `MSYS_NO_PATHCONV=1` in Git Bash):
+```
+python scripts/watch_sysops.py rm   /system/apps/com.realthread.Settings/app.prc.cache     # if a stale one exists
+# Settings: rename the stock copy back (one step, no upload)
+python scripts/watch_sysops.py put  <stock Settings app.prc> /system/apps/com.realthread.Settings/app.prc.cache d0b3512fcd724f9b840a84c4364914d5eb89a314  # if app.prc.stock is gone
+python scripts/watch_sysops.py swap /system/apps/com.realthread.Settings     # (put a copy at app.prc.cache first)
+# Sport: push stock back (~12 min at ~12 KB/s)
+python scripts/watch_sysops.py put  watch-dump/system/apps/com.realthread.Sport/app.prc /system/apps/com.realthread.Sport/app.prc df345391820a7ae72852da330e3c2ea067bb1cbc
+```
+A factory reset does NOT undo these (it wipes /user, not /system).
