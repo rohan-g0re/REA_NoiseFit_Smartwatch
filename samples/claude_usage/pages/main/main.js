@@ -13,7 +13,7 @@
 // null, '~83' for psrc 'budget'; 3+ chars go to the smaller lbl_big3) with the orange superscript '%' (lbl_pct /
 // lbl_pct3, hidden for '--'); white, amber >= 90 %, grey when the payload is stale.  Ledger rows: 'Resets' |
 // lbl_v1 = week.resets_txt ('Sun 16:59', phone line) or week.resets (unix) as watch-local 'Thu 09:00', else '--';
-// 'Week' | '7 days >' opens pages/days/days (btn_week covers the number and both rows, bindtap onWeekTap,
+// 'Last 7 days >' opens pages/days/days (btn_week covers the number and both rows, bindtap onWeekTap,
 // pm.navigateTo({url}) = Timer onClickCustomBtn / Calculator tipPress shape, watch-app-api.md 3.1).  Row 3: the chat
 // bubble (img_chat; btn_chat, bindtap onChatTap -> pages/chat/chat, shown in every state) and lbl_footer, the dim
 // freshness line ('updated 3m ago', 'phone 5m ago', 'PC offline - 5h ago', amber when late/stale).
@@ -164,7 +164,7 @@
     out.lbl_k1 = show({});
     out.lbl_v1 = show({ value: rt === '' ? DASH : rt });
     out.lbl_k2 = show({});
-    out.lbl_v2 = show({});
+    out.lbl_v2 = { hide: true };
     out.img_go = show({});
     out.btn_week = show({});
 

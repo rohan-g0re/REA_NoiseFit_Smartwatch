@@ -10,14 +10,14 @@
 // k = round(48 * share / 100) of them clockwise from 12 o'clock: tkw_0..tkw_(k-2) white, tko_(k-1) orange (static
 // images, only visible/hide change).  lbl_big = the number part of human(tok) ('558', Gilroy-Bold, centred at x 200),
 // lbl_unit = its suffix ('M' / 'B' / 'k', orange superscript; its x follows the number's width, estimated from the
-// font's advance widths).  Footer: lbl_date 'Wed 28' (or 'Today'), grey dot, lbl_share '39% of week'.
+// font's advance widths).  Footer: lbl_date 'Wed 28' (or 'Today'), centred.
 // No daily data -> "no daily data".  Back: btn_back / btn_back2 (bindtap onBackTap) or swipe right -> navigateBack.
 (function () {
   var N_TICKS = 48;
   var BIG_CX = 200, BIG_SIZE = 54, UNIT_Y = 231, UNIT_W = 40, UNIT_H = 22, UNIT_GAP = 5;
   // Gilroy advance widths per 100 px (Gilroy-Medium.ttf of the watch; Bold is ~4 % wider)
   var ADV = { '0': 63, '1': 36, '2': 53, '3': 54, '4': 58, '5': 54, '6': 54, '7': 49, '8': 56, '9': 54, '.': 24, '-': 52 };
-  var DATA_IDS = ['lbl_big', 'lbl_unit', 'lbl_date', 'img_sep', 'lbl_share'];
+  var DATA_IDS = ['lbl_big', 'lbl_unit', 'lbl_date'];
 
   var touch = null, transitions = null, F = null;
   try { touch = require('touch'); } catch (e) { touch = null; }
@@ -81,8 +81,6 @@
     out.lbl_unit = parts[1] ? { visible: true, value: parts[1], rect: { x: x, y: UNIT_Y, width: UNIT_W, height: UNIT_H } }
                             : { hide: true };
     out.lbl_date = { visible: true, value: isToday ? 'Today' : (r.wd !== '' ? r.wd + ' ' + r.dd : 'Day ' + (r.i - 6)) };
-    out.img_sep = { visible: true };
-    out.lbl_share = { visible: true, value: (share === null ? '--' : share + '%') + ' of week' };
     return out;
   }
 

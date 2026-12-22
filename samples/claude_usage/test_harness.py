@@ -886,7 +886,8 @@ def main(argv):
     h.check("main pct: big '42' + '%', resets 'Wed 00:37' (week.resets, watch-local), tap area shown",
             sd["lbl_big"].get("value") == "42" and sd["lbl_pct"].get("visible") is True
             and sd["lbl_v1"].get("value") == "Wed 00:37" and sd["btn_week"].get("visible") is True
-            and sd["lbl_v2"].get("visible") is True and sd["img_go"].get("visible") is True,
+            and sd["lbl_k2"].get("visible") is True and sd["lbl_v2"].get("hide") is True
+            and sd["img_go"].get("visible") is True,
             q([sd.get("lbl_big"), sd.get("lbl_v1")]))
     sd = screen(PAYLOAD, label="nopct")
     h.check("main no pct: big '--', '%' hidden", sd["lbl_big"].get("value") == "--" and sd["lbl_pct"].get("hide") is True)
@@ -980,9 +981,10 @@ def main(argv):
     DET = "PAGES['pages/dayDetail/dayDetail']"
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 3}); %s.onShow();\n" % (DET, DET), store=stored(P2), label="det3")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    want = {"lbl_big": "558", "lbl_unit": "M", "lbl_date": "Thu 29", "lbl_share": "44% of week"}
+    want = {"lbl_big": "558", "lbl_unit": "M", "lbl_date": "Thu 29"}
     got = dict((k, sd.get(k, {}).get("value")) for k in want)
-    h.check("detail index 3: 558 / M / Thu 29 / 44% of week", got == want, q(got))
+    h.check("detail index 3: 558 / M / Thu 29, no '% of week' line", got == want and "lbl_share" not in sd
+            and "img_sep" not in sd, q(got))
     vis = [i for i in range(48) if sd.get("tkw_%d" % i, {}).get("visible")]
     org = [i for i in range(48) if sd.get("tko_%d" % i, {}).get("visible")]
     h.check("detail index 3: dial 21 of 48 ticks lit (20 white + tick 20 orange), unit right of the number",
@@ -991,9 +993,9 @@ def main(argv):
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 6});\n%s.onBackTap({type: 'tap'});\n%s.onPageTouch({swipe: "
                    "'right'});\n" % (DET, DET, DET), store=stored(P2), label="det6")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    h.check("detail index 6: 'Today', 154 M, 12% of week",
+    h.check("detail index 6: 'Today', 154 M",
             sd["lbl_date"].get("value") == "Today" and sd["lbl_big"].get("value") == "154"
-            and sd["lbl_unit"].get("value") == "M" and sd["lbl_share"].get("value") == "12% of week")
+            and sd["lbl_unit"].get("value") == "M")
     h.check("detail: back button + swipe right -> one navigateBack (leaving guard)",
             len([1 for t, _ in ev if t == "BACK"]) == 1)
     rc, ev = h.run(cu, lifecycle + "pm.navigateBack = function () { OUT('BACKFAIL', 1); throw new Error('x'); };\n"
@@ -1019,15 +1021,15 @@ def main(argv):
     sd = last_setdata(ev, "SETDATA_DETAIL")
     h.check("detail: no week.days -> 'no daily data', number + footer hidden, dial ticks off",
             sd["lbl_empty"].get("value") == "no daily data" and sd["lbl_big"].get("hide") is True
-            and sd["lbl_share"].get("hide") is True and sd["tko_0"].get("hide") is True and rc == 0)
+            and sd["lbl_date"].get("hide") is True and sd["tko_0"].get("hide") is True and rc == 0)
     p = json.loads(q(P2)); p["week"]["days"] = [0] * 7; del p["day"]; del p["week"]["day0"]
     rc, ev = h.run(cu, lifecycle + "%s.onLoad({index: 1});\n" % DET, store=stored(p), label="detzero")
     sd = last_setdata(ev, "SETDATA_DETAIL")
-    h.check("detail: zero week, no dates -> 'Day -5', '0' (no unit), '-- of week', no ticks",
+    h.check("detail: zero week, no dates -> 'Day -5', '0' (no unit), no ticks",
             sd["lbl_date"].get("value") == "Day -5" and sd["lbl_big"].get("value") == "0"
-            and sd["lbl_unit"].get("hide") is True and sd["lbl_share"].get("value") == "-- of week"
+            and sd["lbl_unit"].get("hide") is True
             and not any(sd.get("tkw_%d" % i, {}).get("visible") or sd.get("tko_%d" % i, {}).get("visible")
-                        for i in range(48)), q([sd.get("lbl_date"), sd.get("lbl_share")]))
+                        for i in range(48)), q([sd.get("lbl_date")]))
 
     # 17. chat: modules/chatStore.js (thread store, routing), modules/btlink.js (BT off/on with a fake 'bluetooth'),
     #     pages/chat + pages/chatDetail, main CHAT entry
