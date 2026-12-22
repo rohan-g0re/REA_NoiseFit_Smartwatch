@@ -1,28 +1,48 @@
-# REA Watch
+# REA NoiseFit Smartwatch
 
 <p align="center">
-  <img src="docs/img/cover.jpg" alt="REA Watch cover" width="560">
+  <img src="docs/img/cover.jpg" alt="cover" width="560">
 </p>
 
-Shows Claude usage on a smartwatch. A laptop script writes a short usage file, an iPhone Shortcut turns it into a
-notification, the phone app mirrors it over Bluetooth, and a small watch app parses and draws it. The watch has no
-internet of its own.
+Reverse-engineering notes and tooling for a **Noise ColorFit Pro 6 Max** smartwatch — an RT-Thread *PersimWear*
+("DFUTURE") device that runs JavaScript apps and `.dial` watch faces over a uRPC service bus. The headline result:
+a custom **Claude usage** app on the watch, fed from the phone over Bluetooth, with no internet on the watch itself.
 
-## How it works
+This is a personal research project on my own device. It is **not affiliated with, endorsed by, or supported by
+Noise / Nexxbase or Anthropic.** See `NOTICE` for what is intentionally left out.
 
-1. `scripts/publish_usage.py` (scheduled every 30 minutes) writes `usage.txt` from the local logs read by
-   `scripts/claude_usage.py` and publishes it to a secret gist.
+## What's here
+
+- **Watch protocol & transport** — BLE framing (MCF frames), the install container, activation and app-package
+  formats: `docs/dfuture-protocol.md`, `docs/install-container.md`, `docs/app-package.md`, `docs/activation-flow.md`.
+- **Format decoders & builders** — `.prc` apps and `.dial` faces: `scripts/prc_tool.py`, `scripts/pld_tool.py`,
+  `scripts/app_build.py`, `scripts/dial_build.py`, `scripts/face_build.py`, `docs/prc-format.md`,
+  `docs/dfuture-dial-format.md`.
+- **A watch simulator** — renders and runs the app UI on the host for development: `scripts/watch_sim.py`,
+  `scripts/watch_sim/`, `docs/watch-sim.md`, `docs/screen-render.md`.
+- **BLE client** — talk to the watch from a laptop: `scripts/dfuture_client.py`, `scripts/ble_pair.py`,
+  `scripts/watch_release.py`.
+- **The Claude watch app** — JavaScript app that shows today's tokens, the weekly-limit bar and the last 7 days:
+  `samples/claude_usage/`.
+- **Custom watch faces** — generators and a sample "Claude" face: `scripts/faces/`, `scripts/make_faces.py`,
+  `samples/dial/`.
+- **Usage pipeline** — collect Claude usage on the host and relay it to the watch via an iPhone Shortcut +
+  notification mirror: `scripts/claude_usage.py`, `scripts/publish_usage.py`, `docs/ios-shortcut-recipe.md`.
+- **iPhone companion app (parked)** — Swift sources for a bridge app: `ios/ClaudeWrist/`.
+
+## How the Claude app gets its data
+
+1. A host script writes a short usage file and publishes it to a secret gist.
 2. An iPhone Shortcut fetches the file and posts a `Claude usage` notification.
-3. The watch's companion phone app mirrors the notification to the watch over Bluetooth.
-4. The watch app (`samples/claude_usage/`) catches it in `service/usageService.js` and shows today's tokens, the
-   weekly-limit bar and the last 7 days.
+3. The watch's companion phone channel mirrors the notification to the watch over Bluetooth.
+4. The watch app (`samples/claude_usage/`) parses it in `service/usageService.js` and draws the screen.
 
-The owner's guide is `docs/claude-watch.md`.
+## Acknowledgements
 
-## Layout
+Built on open-source reverse-engineering tooling — thanks to
+[REA](https://github.com/morluto/rea), [JADX](https://github.com/skylot/jadx) and
+[blutter](https://github.com/worawit/blutter).
 
-- **scripts/**: usage collection and publishing, watch protocol and build tools
-- **samples/claude_usage/**: the watch app (JavaScript)
-- **ios/ClaudeWrist/**: iPhone app sources (Swift)
-- **docs/**: protocol notes, design docs and Shortcut recipes
-- **PROGRESS.md**: running log
+## License
+
+MIT — see `LICENSE`.

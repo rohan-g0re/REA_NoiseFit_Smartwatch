@@ -1,0 +1,27 @@
+NOTICE — scope and intentional omissions
+=========================================
+
+This repository documents reverse-engineering of a smartwatch I own, for
+interoperability and personal use. It is not affiliated with or endorsed by the
+device vendor (Noise / Nexxbase) or by Anthropic.
+
+To respect third-party intellectual property, the following are intentionally
+NOT included, even though they exist in my private working tree:
+
+  - Vendor firmware and any disassembly of it, including the derived syscall /
+    system-API map used by the simulator (`scripts/watch_sim/sys_api.json`).
+    As a result, the simulator in this repo is illustrative and will not run
+    end-to-end without that host-API map.
+  - Verbatim vendor resources: font resource tables (`values/fonts.xml`) and
+    the host touch/runtime module ported from the vendor SDK
+    (`scripts/watch_sim/runtime/mods.js`).
+  - Vendor protocol schemas from the superseded "Creek" SDK branch.
+  - Decompiled third-party application sources (the Android companion app was
+    examined with JADX + blutter; those outputs are not redistributed here).
+
+Device identifiers (Bluetooth MAC, serial), personal account identifiers,
+secrets and local paths have been removed from the code and from the full git
+history. Any residual identifier is a placeholder.
+
+If you are a rights holder and believe something here should be removed, please
+open an issue.
